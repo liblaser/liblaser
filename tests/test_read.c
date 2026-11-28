@@ -26,7 +26,7 @@ static enum {
     BAD_LOST,       /* MEDIUM ERROR, and every read after it too - block 0
                      * included - until the disc is started again; then the
                      * blocks read if restart_cures */
-    BAD_SPOTS,      /* MEDIUM ERROR on 4 blocks every 160: a weak zone */
+    BAD_SPOTS,      /* MEDIUM ERROR on 4 blocks every 160 */
 } bad_mode;
 static uint32_t bad_lo, bad_hi;
 
@@ -693,8 +693,8 @@ static void lone_bad_blocks_stay_narrow(void)
     laser_read_blocks(1, 5000, 32, buffer);
     CHECK(laser_unreadable_blocks(1, 5000, 1000) == 4);
 
-    /* Another spot, well past the first - out of its weak zone: narrowed
-     * down too, not skipped. */
+    /* Another spot, farther than LASER_NEAR_BAD_BLOCKS past the first:
+     * narrowed down too, not skipped. */
     bad_lo = 10000;
     bad_hi = 10004;
     entry.stream_end = 0;
@@ -721,9 +721,9 @@ static void lone_bad_blocks_stay_narrow(void)
     CHECK(laser_unreadable_blocks(1, 9976, 1000) == 256);
 }
 
-static void weak_zone_is_skipped(void)
+static void spots_in_a_stream_are_skipped(void)
 {
-    check_case("a weak zone, spots 160 blocks apart");
+    check_case("spots 160 blocks apart, met in a stream");
     fresh_disc();
     bad_mode = BAD_SPOTS;
     bad_lo = 20000;
@@ -740,6 +740,27 @@ static void weak_zone_is_skipped(void)
     CHECK(laser_unreadable_blocks(1, 20000, 4) == 4);
     /* At most as many blocks as the zone held lost past it. */
     CHECK(laser_unreadable_blocks(1, 21280 + 1280, 1) == 0);
+}
+
+static void landing_near_unreadable_blocks_is_skipped(void)
+{
+    check_case("a medium error landing near blocks found unreadable");
+    fresh_disc();
+    bad_mode = BAD_SPOTS;
+    bad_lo = 20000;
+    bad_hi = 21280;
+
+    /* The first spot, landed on: landed again and narrowed down. */
+    laser_read_blocks(1, 20000, 32, buffer);
+    CHECK(laser_unreadable_blocks(1, 20000, 1000) == 4);
+
+    /* A seek to the next one, out of the stream: skipped after one failed
+     * read, neither landing again nor narrowing down. */
+    entry.stream_end = 0;
+    commands = 0;
+    CHECK(laser_read_blocks(1, 20160, 32, buffer) == LASER_ERR_IO);
+    CHECK(commands == 1);
+    CHECK(laser_unreadable_blocks(1, 20160, 1000) == 256);
 }
 
 static void blocks_sent_before_a_medium_error_are_returned(void)
@@ -782,7 +803,8 @@ int main(void)
     damaged_stretch_is_skipped();
     dead_band_is_crossed();
     lone_bad_blocks_stay_narrow();
-    weak_zone_is_skipped();
+    spots_in_a_stream_are_skipped();
+    landing_near_unreadable_blocks_is_skipped();
     blocks_sent_before_a_medium_error_are_returned();
 
     return check_result();

@@ -173,14 +173,6 @@ typedef struct {
      * its oldest range for a new one, it only grows. Under learnt_lock. */
     unsigned unreadable_total;
 
-    /* The chunk a read made ahead last failed on with a medium error: the
-     * reader's read of it starts at the smaller size a medium error is
-     * narrowed down with, rather than try the whole of it again. A count of
-     * 0: none. Taken by that read, forgotten when the disc changes. See
-     * read_chunked() in read.c. Under learnt_lock. */
-    uint32_t ahead_medium_lba;
-    uint32_t ahead_medium_count;
-
     /* A drive that lost its way: the disc restarted before the next read
      * sent to it (restart_pending), and the restarts made in the area of
      * the disc around restart_area_lba, at most LASER_RESTARTS_PER_AREA.
@@ -310,13 +302,6 @@ typedef struct {
     uint64_t xfer_us;
     uint64_t xfer_count;
     int      slow_warned;
-    /* The places the drive answered "no seek complete" (03/02/00) since the
-     * registration, as the block of the read that failed - the first few,
-     * as many as seek_failures - and whether that has been reported: see
-     * note_seek_failure_locked() in scsi.c. Under io_lock. */
-    uint32_t seek_places[3];
-    int      seek_failures;
-    int      seek_warned;
     /* The block after the last successful read: only a read starting there
      * is sampled, a seek costing what a slow link does. Under io_lock. */
     uint32_t xfer_next_lba;
@@ -454,11 +439,6 @@ typedef struct {
      * A count of 0: none. Under io_lock. */
     uint32_t        unanswered_lba;
     uint32_t        unanswered_count;
-    /* Whether that read was given the whole of READ_DATA_PHASE_TIMEOUT_MS
-     * (laser_entry_t::read_timed_out): the read of those sectors that
-     * follows then fails at once, see laser_scsi_cdb_read(). Under
-     * io_lock. */
-    int             unanswered_long;
 
     /* The read commands sent since a consumer last came or went, for the
      * log of the next one to go: see laser_log_reads(). Counted without a

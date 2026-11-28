@@ -238,13 +238,10 @@ void laser_forget_disc(laser_entry_t *e, int token)
     (void) token;
 }
 
-/* Warnings saying the drive failed to seek: see seek_failures(). */
-static int seek_warnings;
-
 void laser_log(laser_log_level_t level, const char *fmt, ...)
 {
-    if (level == LASER_LOG_WARN && strstr(fmt, "failed to seek") != NULL)
-        seek_warnings++;
+    (void) level;
+    (void) fmt;
 }
 
 /* ---- helpers ---- */
@@ -536,42 +533,6 @@ static void sense(void)
     CHECK(why.cause == LASER_FAILURE_MEDIUM);
 }
 
-static void seek_failures(void)
-{
-    laser_failure_t why;
-
-    begin("no seek complete, in three places: the supply named, once",
-          reads_fail);
-    sense_key = 3, sense_asc = 0x02, sense_ascq = 0;
-    entry.seek_failures = entry.seek_warned = 0;
-    seek_warnings = 0;
-    CHECK(read_block_at(&why, 2, 100) == LASER_ERR_IO);
-    CHECK(read_block_at(&why, 2, 1000000) == LASER_ERR_IO);
-    CHECK(seek_warnings == 0);
-    CHECK(read_block_at(&why, 2, 10914784) == LASER_ERR_IO);
-    CHECK(seek_warnings == 1);
-    CHECK(read_block_at(&why, 2, 20000000) == LASER_ERR_IO);
-    CHECK(seek_warnings == 1);
-
-    begin("no seek complete, again and again in one place: not the supply",
-          reads_fail);
-    entry.seek_failures = entry.seek_warned = 0;
-    seek_warnings = 0;
-    for (int i = 0; i < 4; i++)
-        CHECK(read_block_at(&why, 2, 10914784 + 32 * (uint32_t)i) == LASER_ERR_IO);
-    /* Nor with block 0 failing as well: two places. */
-    CHECK(read_block_at(&why, 2, 0) == LASER_ERR_IO);
-    CHECK(seek_warnings == 0);
-
-    begin("an unreadable sector: not taken for the supply", reads_fail);
-    sense_key = 3, sense_asc = 0x11, sense_ascq = 5;
-    entry.seek_failures = entry.seek_warned = 0;
-    seek_warnings = 0;
-    for (int i = 0; i < 3; i++)
-        CHECK(read_block(&why, 2) == LASER_ERR_IO);
-    CHECK(seek_warnings == 0);
-}
-
 static void deferred_sense(void)
 {
     laser_failure_t why;
@@ -628,10 +589,10 @@ static void unanswered_reads(void)
     CHECK(why.cause == LASER_FAILURE_NO_ANSWER);
 
     /* No begin(): the device goes on from the read-ahead above. */
-    check_case("then the same block read: given up at once, the read-ahead "
-               "having had a read's whole time");
+    check_case("then the same block read: sent, the drive's deferred medium "
+               "error taken as the answer for these sectors");
     CHECK(read_block(&why, 2) == LASER_ERR_IO);
-    CHECK(sent[OP_READ_10] == 1);
+    CHECK(sent[OP_READ_10] == 2);
     CHECK(why.cause == LASER_FAILURE_NO_ANSWER);
 
     begin("a read the drive stops answering after 1024 bytes",
@@ -705,7 +666,6 @@ int main(void)
 
     framing();
     sense();
-    seek_failures();
     deferred_sense();
     unanswered_reads();
     once();

@@ -53,42 +53,38 @@
 
 /* A medium error at most this many blocks past a range recorded unreadable
  * is the same damaged stretch - a scratch along the track, a protection's
- * region - and is skipped rather than narrowed down: see read_chunked(). By
- * as many blocks as the range before it holds, the skip doubling, and this
- * many at most: 2 MiB, a second of a BD's film. */
+ * region - and is skipped rather than narrowed down: see read_chunked(). The
+ * first skip as long as the range before it, this many at most: 2 MiB, a
+ * second of a BD's film; the next ones doubling, see LASER_SKIP_BLOCKS. */
 #define LASER_STRETCH_GAP_BLOCKS  64
 #define LASER_STRETCH_MAX_BLOCKS  1024
 
-/* A medium error at most this many blocks past a range recorded unreadable,
- * farther than LASER_STRETCH_GAP_BLOCKS, is a weak zone of the disc: spots a
- * few hundred blocks apart that do not read between others that do - the
- * first 1250 blocks of a dual-layer BD's second layer, five spots each
- * costing a drive fifteen seconds of landing again and narrowing down, more
- * than a minute of a frozen film. Skipped instead: this many blocks from the
- * spot recorded at once, after one failed command - 512 KiB, a fraction of a
- * second of a BD's film. See read_chunked(). */
-#define LASER_WEAK_ZONE_BLOCKS      4096
-#define LASER_WEAK_ZONE_SKIP_BLOCKS 256
-
-/* The skips above - a damaged stretch's, a weak zone's, a lost drive's -
- * start a band of the disc: a failure in it, or at most
- * LASER_WEAK_ZONE_BLOCKS blocks past its end, skips twice as far as the
- * skip before, without limit (band_skip()). A dual-layer BD had two
- * damaged areas thousands of blocks long - at its second layer's start,
- * and 1.3 million blocks into it - that a drive failed on a box, a phone
- * and a PC alike, with failures of up to eleven seconds and readable blocks
- * here and there between them: skips of at most 1024 blocks took minutes
- * there, doubling skips cross an area in a few failures. A band that does
- * not end is skipped to the disc's end, where the read is refused, which
- * ends the title. The cost: up to as many readable blocks as the band held
- * skipped past its end. */
+/* A READ(10) failing in the middle of a stream of reads, or landing at most
+ * LASER_NEAR_BAD_BLOCKS blocks past a range recorded unreadable, is skipped
+ * at once rather than tried again: LASER_SKIP_BLOCKS blocks from where it
+ * failed, 512 KiB, a fraction of a second of a BD's film. See
+ * read_chunked().
+ *
+ * Each skip - a damaged stretch's, a lost drive's, these - starts a band of
+ * the disc: a failure in it, or at most LASER_NEAR_BAD_BLOCKS blocks past
+ * its end, skips twice as far as the skip before, without limit
+ * (band_skip()). A dual-layer BD had three damaged areas, up to tens of
+ * thousands of blocks long, which a drive failed on a box, a phone and a PC
+ * alike, with failures of up to eleven seconds and readable blocks here and
+ * there in them: skips of at most 1024 blocks took minutes there, doubling
+ * skips cross an area in a few failures. A band that does not end is
+ * skipped to the disc's end, where the read is refused, which ends the
+ * title. The cost: up to as many readable blocks as the band held skipped
+ * past its end. */
+#define LASER_NEAR_BAD_BLOCKS 4096
+#define LASER_SKIP_BLOCKS     256
 
 /* A drive lost its way and still fails the blocks after the disc restarted:
  * this many from them are recorded unreadable at once - 4 MiB, a second or
  * two of a BD's film - and the disc restarted again before the next read,
  * for the drive to reach what follows with its bearings. A BD drive on a
- * box failed so in the weak first 1250 blocks of a disc's second layer,
- * which a PC read through. At most LASER_RESTARTS_PER_AREA restarts within
+ * box failed so in a damaged area at the start of a disc's second layer,
+ * which a PC read through with its retries. At most LASER_RESTARTS_PER_AREA restarts within
  * LASER_LAND_AGAIN_DISTANCE blocks: a drive that restarting does not help
  * gives up there, rather than spend a quarter of a minute on each. */
 #define LASER_LOST_SKIP_BLOCKS    2048
@@ -256,31 +252,6 @@ static void remember_unreadable(laser_entry_t *entry, int token, uint32_t lba,
 
     LOGW("token=%d: LBA %u x %d unreadable, not asked for again until the "
          "disc changes", token, lba, count);
-}
-
-/* A read made ahead failed with a medium error on the @p count blocks at
- * @p lba: see laser_entry_t::ahead_medium_lba. */
-static void note_ahead_medium(laser_entry_t *entry, uint32_t lba, int count)
-{
-    pthread_mutex_lock(&entry->learnt_lock);
-    entry->ahead_medium_lba = lba;
-    entry->ahead_medium_count = (uint32_t)count;
-    pthread_mutex_unlock(&entry->learnt_lock);
-}
-
-/* Whether @p lba is in the chunk a read made ahead last failed on with a
- * medium error; if so, forgotten: one read starts smaller for it. */
-static int take_ahead_medium(laser_entry_t *entry, uint32_t lba)
-{
-    pthread_mutex_lock(&entry->learnt_lock);
-    const int hit = entry->ahead_medium_count != 0 &&
-                    lba >= entry->ahead_medium_lba &&
-                    lba - entry->ahead_medium_lba < entry->ahead_medium_count;
-    if (hit) {
-        entry->ahead_medium_count = 0;
-    }
-    pthread_mutex_unlock(&entry->learnt_lock);
-    return hit;
 }
 
 /* Whether @p st ends a read whatever else is going on. */
@@ -532,15 +503,15 @@ static void stream_reached(laser_entry_t *entry, uint32_t end)
 
 /* How many blocks from @p lba a skip records: @p first, or twice the skip
  * before if @p lba is in the band being skipped or at most
- * LASER_WEAK_ZONE_BLOCKS past it - see LASER_WEAK_ZONE_SKIP_BLOCKS. Never
- * past the last block an LBA can name. */
+ * LASER_NEAR_BAD_BLOCKS past it - see LASER_SKIP_BLOCKS. Never past the
+ * last block an LBA can name. */
 static int band_skip(laser_entry_t *entry, uint32_t lba, int first)
 {
     uint64_t skip = (uint64_t)first;
 
     pthread_mutex_lock(&entry->learnt_lock);
     if (entry->band_skip != 0 && lba >= entry->band_start &&
-        lba <= (uint64_t)entry->band_end + LASER_WEAK_ZONE_BLOCKS) {
+        lba <= (uint64_t)entry->band_end + LASER_NEAR_BAD_BLOCKS) {
         if ((uint64_t)entry->band_skip * 2 > skip) {
             skip = (uint64_t)entry->band_skip * 2;
         }
@@ -566,7 +537,7 @@ static int band_skip(laser_entry_t *entry, uint32_t lba, int first)
  * it holds @p stretch blocks: the blocks from @p lba are recorded unreadable
  * without asking the drive for them - as many as @p stretch, at least the
  * @p chunk that failed, LASER_STRETCH_MAX_BLOCKS at most; or more in a band
- * already being skipped, see band_skip(). */
+ * already being skipped, see band_skip(). For any read, a CD's included. */
 static void skip_stretch(laser_entry_t *entry, int token, uint32_t lba,
                          int chunk, uint32_t stretch)
 {
@@ -583,9 +554,9 @@ static void skip_stretch(laser_entry_t *entry, int token, uint32_t lba,
     remember_unreadable(entry, token, lba, (int)skip);
 }
 
-/* Whether a range recorded unreadable ends at most LASER_WEAK_ZONE_BLOCKS
- * blocks before @p lba: @p lba is then in a weak zone of the disc. */
-static int in_weak_zone(laser_entry_t *entry, uint32_t lba)
+/* Whether a range recorded unreadable holds @p lba or ends at most
+ * LASER_NEAR_BAD_BLOCKS blocks before it. */
+static int near_unreadable(laser_entry_t *entry, uint32_t lba)
 {
     int found = 0;
 
@@ -594,51 +565,48 @@ static int in_weak_zone(laser_entry_t *entry, uint32_t lba)
         const uint64_t start = entry->unreadable[i].lba;
         const uint32_t count = entry->unreadable[i].count;
         found = count != 0 && lba >= start &&
-                lba <= start + count + LASER_WEAK_ZONE_BLOCKS;
+                lba <= start + count + LASER_NEAR_BAD_BLOCKS;
     }
     pthread_mutex_unlock(&entry->learnt_lock);
 
     return found;
 }
 
-/* A medium error at @p lba, in a weak zone: LASER_WEAK_ZONE_SKIP_BLOCKS
- * blocks from it recorded unreadable without asking the drive for them - at
- * least the @p chunk that failed; more in a band already being skipped, see
- * band_skip(). */
-static void skip_weak_zone(laser_entry_t *entry, int token, uint32_t lba,
-                           int chunk)
+/* Whether a READ(10) failing at @p lba is skipped at once rather than tried
+ * again - see "a read failing in a stream is skipped" in read_chunked() -
+ * and where it failed, for the log: in the middle of a stream of reads, or
+ * landing near blocks recorded unreadable. NULL if it is tried again.
+ * @p no_seek: a medium error answered NO SEEK COMPLETE, after which a drive
+ * that may have lost its way lands again while the area allows a restart,
+ * which finds out. */
+static const char *skip_at_once(laser_entry_t *entry, uint32_t lba,
+                                int no_seek)
 {
-    const int skip = band_skip(entry, lba,
-                               chunk > LASER_WEAK_ZONE_SKIP_BLOCKS
-                               ? chunk : LASER_WEAK_ZONE_SKIP_BLOCKS);
-    LOGI("token=%d: LBA %u: a medium error in a weak zone of the disc, "
-         "skipping %d blocks", token, lba, skip);
-    remember_unreadable(entry, token, lba, skip);
+    if (no_seek && restarts_left(entry, lba)) {
+        return NULL;
+    }
+    if (in_stream(entry, lba)) {
+        return "in the middle of a stream";
+    }
+    if (near_unreadable(entry, lba)) {
+        return "near blocks found unreadable";
+    }
+    return NULL;
 }
 
-/* A read in the stream failing from @p lba - not answered in a read's whole
- * time, or a medium error, as @p what says: a band skipped -
- * LASER_WEAK_ZONE_SKIP_BLOCKS blocks, at least the @p chunk that failed,
+/* A READ(10) failing from @p lba - not answered in a read's whole time, or a
+ * medium error, as @p what says - @p where skip_at_once() says: a band
+ * skipped - LASER_SKIP_BLOCKS blocks, at least the @p chunk that failed,
  * more in a band already being skipped, see band_skip(). */
-static void skip_in_stream(laser_entry_t *entry, int token, uint32_t lba,
-                           int chunk, const char *what)
+static void skip_band(laser_entry_t *entry, int token, uint32_t lba,
+                      int chunk, const char *what, const char *where)
 {
     const int skip = band_skip(entry, lba,
-                               chunk > LASER_WEAK_ZONE_SKIP_BLOCKS
-                               ? chunk : LASER_WEAK_ZONE_SKIP_BLOCKS);
-    LOGI("token=%d: LBA %u: %s in the middle of a stream, skipping %d "
-         "blocks", token, lba, what, skip);
+                               chunk > LASER_SKIP_BLOCKS
+                               ? chunk : LASER_SKIP_BLOCKS);
+    LOGI("token=%d: LBA %u: %s %s, skipping %d blocks", token, lba, what,
+         where, skip);
     remember_unreadable(entry, token, lba, skip);
-}
-
-/* Whether a medium error answered with @p asc, at @p lba, is skipped in a
- * stream: not a NO SEEK COMPLETE while the area allows a restart - a drive
- * that may have lost its way lands again, which finds out. */
-static int skip_medium_in_stream(laser_entry_t *entry, uint32_t lba,
-                                 uint8_t asc)
-{
-    return in_stream(entry, lba) &&
-           (asc != SCSI_ASC_NO_SEEK_COMPLETE || !restarts_left(entry, lba));
 }
 
 /* A READ(10) of the single block @p lba was refused with @p status. Logged
@@ -725,7 +693,6 @@ void laser_disc_changed_locked(laser_entry_t *entry)
     memset(entry->unreadable, 0, sizeof(entry->unreadable));
     entry->unreadable_next = 0;
     entry->unreadable_total = 0;
-    entry->ahead_medium_count = 0;
     memset(entry->refused, 0, sizeof(entry->refused));
     entry->restart_pending = 0;
     entry->restarts_in_area = 0;
@@ -914,47 +881,38 @@ int laser_refused_for_good(int token, uint32_t lba)
  * LASER_STRETCH_GAP_BLOCKS blocks past a range recorded unreadable is the
  * same stretch: a scratch along the track, which narrowing down crosses a
  * few blocks at a time, four failed commands each - hours for a few MiB. The
- * blocks from it are recorded unreadable at once, without the drive, as many
- * as the range before holds (skip_stretch()): the range doubles at each
- * failure, LASER_STRETCH_MAX_BLOCKS at most, and a few failures cross what
- * narrowing took hours over. Neither landing again nor narrowing down in it. The
- * cost: up to LASER_STRETCH_MAX_BLOCKS readable blocks recorded past the
- * stretch's end, a second of a film skipped, as a player skips a scratch.
- * The first failure of a stretch is narrowed down, after landing again, as
- * any.
- * A read made ahead failing in a stretch records nothing, as ever: the
- * reader's read that follows skips at once, without the drive.
- *
- * A WEAK ZONE IS SKIPPED TOO. A medium error farther past a range recorded
- * unreadable, but at most LASER_WEAK_ZONE_BLOCKS blocks, is another spot of
- * a weak zone: LASER_WEAK_ZONE_SKIP_BLOCKS blocks from it are recorded at
- * once (skip_weak_zone()), neither landing again nor narrowing down - one
- * failed command a spot rather than seven, and readable blocks between the
- * spots lost with them. Only for READ(10), and not after a NO SEEK COMPLETE
- * while the area allows a restart: a drive that may have lost its way lands
- * again, which finds out.
+ * blocks from it are recorded unreadable at once, without the drive
+ * (skip_stretch()): as many as the range before holds at first,
+ * LASER_STRETCH_MAX_BLOCKS at most, then twice the skip before each time -
+ * see "a band of the disc is crossed" below. Neither landing again nor
+ * narrowing down in it. For a CD's sectors as for a DVD's or a BD's blocks.
  *
  * A READ FAILING IN A STREAM IS SKIPPED; LANDING, IT IS TRIED AGAIN. A
- * chunk carrying on the stream of reads (in_stream()) that the drive did
- * not answer, or answered with a medium error, is the middle of a film
- * running into a part of the disc the drive cannot read: blocks from it
- * are skipped at once, as a band (skip_in_stream()), neither landing again
- * nor narrowing down - by the read made ahead too, for a medium error or
- * when the drive had all of a read's time, which would otherwise send the
- * next chunk to the drive for as long again, up to half a minute each.
- * The cost: a lone bad sector in a film skips LASER_WEAK_ZONE_SKIP_BLOCKS
- * blocks, a fraction of a second. Not after a NO SEEK COMPLETE while the
- * area allows a restart: a drive that may have lost its way lands again,
- * which finds out. A chunk landing somewhere new - the start of a
- * playback, a seek - is tried again first: sent again once when not
- * answered, landed again and narrowed down after a medium error, as
- * described above. Only for READ(10): a CD's sectors are narrowed down
- * wherever they are, a second of silence being worth the commands.
+ * READ(10) chunk carrying on the stream of reads (in_stream()) that the
+ * drive did not answer, or answered with a medium error, is the middle of a
+ * film running into a part of the disc the drive cannot read: blocks from
+ * it are skipped at once (skip_at_once(), skip_band()), neither landing
+ * again nor narrowing down - by the read made ahead too, which would
+ * otherwise leave the next chunk to the drive for as long again, up to half
+ * a minute each. So is a chunk landing at most LASER_NEAR_BAD_BLOCKS
+ * blocks past a range recorded unreadable: a seek into a part of the disc
+ * already known to fail. The cost: a lone bad sector in a film skips
+ * LASER_SKIP_BLOCKS blocks, a fraction of a second, and up to a chunk's
+ * readable blocks before it when the drive sent none of them. Not after a
+ * NO SEEK COMPLETE while the area allows a restart: a drive that may have
+ * lost its way lands again, which finds out. A chunk landing anywhere else
+ * - the start of a playback, a seek - is tried again: sent again once when
+ * not answered, landed again and narrowed down after a medium error, as
+ * described above. A read made ahead failing there records nothing: the
+ * reader's read of the same blocks tries them again. A CD's sectors are
+ * narrowed down wherever they are, a second of silence being worth the
+ * commands.
  *
  * A BAND OF THE DISC IS CROSSED. Each of those skips doubles the one before
- * in the same band - see LASER_WEAK_ZONE_SKIP_BLOCKS - so that a band that
- * does not read at all is crossed in a dozen failures, or the title ended
- * at the disc's end, not frozen for hours.
+ * in the same band - see LASER_SKIP_BLOCKS - so that a band that does not
+ * read at all is crossed in a dozen failures, or the title ended at the
+ * disc's end, not frozen for hours.
+ *
  *
  * @param entry      the token's entry, pinned by the caller, for the
  *                   transfer cap and the blocks known not to read; NULL for
@@ -978,9 +936,11 @@ int laser_refused_for_good(int token, uint32_t lba)
  * @param ahead      whether the read is made ahead of any request, see
  *                   laser_read_blocks_ahead() in laser.h: a chunk that fails
  *                   is tried once, then given up - not narrowed down, not
- *                   read again smaller, not recorded. The blocks before it
- *                   are returned, and the blocks already known not to read
- *                   are answered without the drive, as for any read.
+ *                   read again smaller, recorded only where it is skipped
+ *                   at once, see "a read failing in a stream is skipped"
+ *                   above. The blocks before it are returned, and the
+ *                   blocks already known not to read are answered without
+ *                   the drive, as for any read.
  */
 static int read_chunked_entry(laser_entry_t *entry, int token, uint32_t lba,
                               int num_blocks, int block_size, int cdb_len,
@@ -1043,33 +1003,6 @@ static int read_chunked_entry(laser_entry_t *entry, int token, uint32_t lba,
             const int known = known_bad_block(entry, at, &chunk, refusals);
             if (known != 0) {
                 return blocks_done > 0 ? blocks_done : known;
-            }
-        }
-
-        /* Blocks a read made ahead has just failed on with a medium error:
-         * the drive spent its own retries on them then, and would again.
-         * Narrowed down at once, as if this read had failed the same way -
-         * the first smaller read is their second attempt. */
-        if (!ahead && entry != NULL && medium_since == 0 &&
-            take_ahead_medium(entry, at)) {
-            /* In a damaged stretch: skipped, the read-ahead's failure
-             * being the drive's answer. */
-            const uint32_t stretch = stretch_before(entry, at);
-            if (stretch != 0) {
-                skip_stretch(entry, token, at, chunk, stretch);
-                return blocks_done > 0 ? blocks_done : (int)LASER_ERR_IO;
-            }
-            /* In a weak zone: skipped as well - see "a weak zone is
-             * skipped too" above. */
-            if (refusals && in_weak_zone(entry, at)) {
-                skip_weak_zone(entry, token, at, chunk);
-                return blocks_done > 0 ? blocks_done : (int)LASER_ERR_IO;
-            }
-            medium_since = laser_monotonic_ms_now();
-            medium_split = 1;
-            if (chunk > LASER_MEDIUM_NARROW_MIN_BLOCKS) {
-                split_cap = (chunk / 2) * block_size;
-                continue;
             }
         }
 
@@ -1142,27 +1075,21 @@ static int read_chunked_entry(laser_entry_t *entry, int token, uint32_t lba,
             if (entry == NULL || ahead) {
                 /* Read ahead: one attempt was the whole of it. Whoever
                  * wants these blocks reads them with the patience they are
-                 * worth - narrowed down at once after a medium error. And
-                 * nowhere to record without an entry. */
+                 * worth - unless they are skipped at once, see "a read
+                 * failing in a stream is skipped" above. And nowhere to
+                 * record without an entry. */
+                const char *where = NULL;
                 if (entry != NULL && refusals && st == LASER_ERR_IO &&
-                    why.cause == LASER_FAILURE_MEDIUM &&
-                    skip_medium_in_stream(entry, at + (uint32_t)sent,
-                                          why.asc)) {
-                    /* In the middle of a stream: skipped - see "a read
-                     * failing in a stream" above. */
-                    skip_in_stream(entry, token, at + (uint32_t)sent,
-                                   chunk - sent, "a medium error");
-                } else if (entry != NULL && st == LASER_ERR_IO &&
-                           why.cause == LASER_FAILURE_MEDIUM) {
-                    note_ahead_medium(entry, at, chunk);
+                    (why.cause == LASER_FAILURE_MEDIUM ||
+                     why.cause == LASER_FAILURE_NO_ANSWER)) {
+                    where = skip_at_once(entry, at + (uint32_t)sent,
+                                         why.cause == LASER_FAILURE_MEDIUM &&
+                                         why.asc == SCSI_ASC_NO_SEEK_COMPLETE);
                 }
-                /* Not answered in the middle of a stream: skipped - see "a
-                 * read not answered" above. */
-                if (entry != NULL && refusals && st == LASER_ERR_IO &&
-                    why.cause == LASER_FAILURE_NO_ANSWER &&
-                    in_stream(entry, at)) {
-                    skip_in_stream(entry, token, at + (uint32_t)sent,
-                                   chunk - sent, "not answered");
+                if (where != NULL) {
+                    skip_band(entry, token, at + (uint32_t)sent, chunk - sent,
+                              why.cause == LASER_FAILURE_MEDIUM
+                              ? "a medium error" : "not answered", where);
                 }
                 blocks_done += sent;
             } else if (refusals && laser_status_is_positional(st)) {
@@ -1182,26 +1109,21 @@ static int read_chunked_entry(laser_entry_t *entry, int token, uint32_t lba,
                 const uint32_t bad = at + (uint32_t)sent;
                 const int left = chunk - sent;
                 const uint32_t stretch = stretch_before(entry, bad);
+                const char *where = NULL;
                 if (stretch != 0) {
                     /* A damaged stretch met already: skipped - see "a
                      * damaged stretch is skipped" above. */
                     blocks_done += sent;
                     skip_stretch(entry, token, bad, left, stretch);
                 } else if (refusals && !land_again_done &&
-                           skip_medium_in_stream(entry, bad, why.asc)) {
-                    /* In the middle of a stream: skipped - see "a read
-                     * failing in a stream" above. */
+                           (where = skip_at_once(entry, bad,
+                                    why.asc == SCSI_ASC_NO_SEEK_COMPLETE))
+                           != NULL) {
+                    /* Skipped at once - see "a read failing in a stream is
+                     * skipped" above. */
                     blocks_done += sent;
-                    skip_in_stream(entry, token, bad, left,
-                                   "a medium error");
-                } else if (refusals && !land_again_done &&
-                           (why.asc != SCSI_ASC_NO_SEEK_COMPLETE ||
-                            !restarts_left(entry, bad)) &&
-                           in_weak_zone(entry, bad)) {
-                    /* Another spot of a weak zone: skipped - see "a weak
-                     * zone is skipped too" above. */
-                    blocks_done += sent;
-                    skip_weak_zone(entry, token, bad, left);
+                    skip_band(entry, token, bad, left, "a medium error",
+                              where);
                 } else if (sent == 0 && refusals && !land_again_done) {
                     /* Maybe a landing the drive failed: away and back, then
                      * the chunk again - see "a medium error is read again
@@ -1291,11 +1213,14 @@ static int read_chunked_entry(laser_entry_t *entry, int token, uint32_t lba,
                  * From the first block the drive did not send: those it
                  * sent before stopping are returned, not lost with the
                  * rest of the chunk. */
-                if (refusals && in_stream(entry, at)) {
-                    /* In the middle of a stream: skipped - see "a read failing
-                     * in a stream" above. */
-                    skip_in_stream(entry, token, at + (uint32_t)sent,
-                                   chunk - sent, "not answered");
+                const char *where = refusals
+                                  ? skip_at_once(entry, at + (uint32_t)sent, 0)
+                                  : NULL;
+                if (where != NULL) {
+                    /* Skipped at once - see "a read failing in a stream is
+                     * skipped" above. */
+                    skip_band(entry, token, at + (uint32_t)sent, chunk - sent,
+                              "not answered", where);
                 } else if (refusals && !unanswered_again) {
                     /* Landing: sent again, once. */
                     LOGI("token=%d: LBA %u x %d not answered, landing: "

@@ -407,62 +407,6 @@ static void sample_throughput_locked(laser_entry_t *entry, int data_len,
          (unsigned long long)per_ms, entry->ep_max_packet);
 }
 
-/* Places with a seek failure - MEDIUM ERROR, NO SEEK COMPLETE - before they
- * are reported as a sign of the drive's supply: one is a disc's flaw, or the
- * drive's at one place, a few far apart are not. Places closer than
- * LASER_SEEK_PLACE_BLOCKS are one. */
-#define LASER_SEEK_FAILURES_WARN 3
-#define LASER_SEEK_PLACE_BLOCKS  65536
-
-_Static_assert(LASER_SEEK_FAILURES_WARN <=
-               sizeof(((laser_entry_t *)0)->seek_places) / sizeof(uint32_t),
-               "seek_places too small");
-
-/* Counts the places where the drive answered "no seek complete" to a read
- * of @p lba, and reports once per registration, when they keep coming,
- * that the supply may be the cause.
- *
- * The other face of an underpowered drive, beside the slow reads above: a
- * drive on a supply that sags or ripples under the current of a seek - a
- * phone charger on a Y cable, a host port too weak for it - reads in order
- * and fails to settle on a track after a jump, then often goes on failing
- * every seek, on any part of the disc. A BD drive did so on a 24 W charger
- * and read the same zone on a PC's USB 3 port alone. Nothing in the
- * commands cures it; a powered hub with a regulated supply does.
- *
- * Counted by place, not by failure: a drive failing again and again at one
- * place is not short of power. A BD drive did so on a PC as on a box, at
- * the start of a disc's second layer, read across from the first - and
- * read it reached directly.
- *
- * Caller MUST already hold entry->io_lock. */
-static void note_seek_failure_locked(laser_entry_t *entry, uint8_t sense_key,
-                                     uint8_t asc, uint32_t lba)
-{
-    if (sense_key != SCSI_SENSE_KEY_MEDIUM_ERROR ||
-        asc != SCSI_ASC_NO_SEEK_COMPLETE || entry->seek_warned) {
-        return;
-    }
-    for (int i = 0; i < entry->seek_failures; i++) {
-        const uint32_t place = entry->seek_places[i];
-        const uint32_t distance = lba > place ? lba - place : place - lba;
-        if (distance < LASER_SEEK_PLACE_BLOCKS) {
-            return;
-        }
-    }
-    entry->seek_places[entry->seek_failures++] = lba;
-    if (entry->seek_failures < LASER_SEEK_FAILURES_WARN) {
-        return;
-    }
-    entry->seek_warned = 1;
-
-    /* Kept under the log line limit (LOG_LINE_MAX in registry.c). */
-    LOGW("token=%d, usb %04x:%04x: the drive failed to seek in %d places "
-         "(sense 03/02/00) - a drive on a poor supply does this: try a "
-         "powered hub with a regulated supply, not a charger or a Y cable",
-         entry->token, entry->vid, entry->pid, entry->seek_failures);
-}
-
 /* ============================================================================
  * Public: laser_scsi_cdb() - the generic, retrying, mutex-protected CDB
  * primitive everything else goes through.
@@ -682,29 +626,7 @@ static laser_status_t scsi_cdb(int token, const uint8_t *cdb, int cdb_len,
     /* Whether the drive, stopped, has been told to start: once a command. */
     int start_sent = 0;
 
-    /* A read made ahead of these very sectors went unanswered for the whole
-     * of a read's time, with nothing asked of the drive since: it had all
-     * the time it takes, and would take as long again. Not for a read made
-     * ahead itself, which tries for what it is worth. */
-    int answered_already = 0;
-    if (is_read && max_resets >= LASER_READ_MAX_RESETS &&
-        entry->unanswered_count != 0 && entry->unanswered_long &&
-        read_lba >= entry->unanswered_lba &&
-        read_lba - entry->unanswered_lba < entry->unanswered_count) {
-        LOGW("token=%d: cdb 0x%02x%s - not answered in a read's whole time "
-             "when read ahead: these sectors, giving up on this read",
-             token, cdb[0], where);
-        entry->unanswered_count = 0;
-        answered_already = 1;
-        reason_logged = 1;
-        result = LASER_ERR_IO;
-        if (why != NULL) {
-            why->cause = LASER_FAILURE_NO_ANSWER;
-        }
-    }
-
-    for (int attempt = 1; !answered_already && attempt <= max_attempts;
-         attempt++) {
+    for (int attempt = 1; attempt <= max_attempts; attempt++) {
         attempts_made = attempt;
 
         /* Cancellation is honoured between attempts: a transfer already
@@ -818,7 +740,6 @@ static laser_status_t scsi_cdb(int token, const uint8_t *cdb, int cdb_len,
                          token, cdb[0], where);
                     entry->unanswered_lba = read_lba;
                     entry->unanswered_count = read_count;
-                    entry->unanswered_long = entry->read_timed_out;
                     reason_logged = 1;
                     result = LASER_ERR_IO;
                     /* Stuck on the sectors when it had all of a read's
@@ -1065,10 +986,6 @@ static laser_status_t scsi_cdb(int token, const uint8_t *cdb, int cdb_len,
             reason_logged = 1;
             result = LASER_ERR_REFUSED;
             break;
-        }
-
-        if (is_read) {
-            note_seek_failure_locked(entry, sense_key, asc, read_lba);
         }
 
         /* An unreadable sector: see LASER_READ_MAX_MEDIUM_ERRORS. The same
