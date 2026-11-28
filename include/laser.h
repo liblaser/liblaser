@@ -575,8 +575,9 @@ void laser_css_session_end(int token, const void *owner);
  * BLOCKS KNOWN NOT TO READ ARE NOT ASKED FOR AGAIN, by any consumer of the
  * token, until the disc changes:
  *   - a range the disc could not be read in - the drive answered with a
- *     medium error, or did not answer the read at all while answering that
- *     it was ready: a read starting in it fails with LASER_ERR_IO at once,
+ *     medium error or a timeout on logical unit (04h/3Eh/02h), or did not
+ *     answer the read at all while answering that it was ready: a read
+ *     starting in it fails with LASER_ERR_IO at once,
  *     and one reaching it is a short read stopping before it.
  *     laser_unreadable_blocks() says how far the range goes. A LASER_ERR_IO
  *     that is not the disc's - a drive not ready in time, a transport
@@ -616,6 +617,33 @@ int laser_read_blocks(int token, uint32_t lba, int num_blocks,
  * ahead is called off when the player jumps elsewhere.
  */
 int laser_read_blocks_ahead(int token, uint32_t lba, int num_blocks,
+                            uint8_t *buffer);
+
+/**
+ * laser_read_blocks(), for a PROBE: a read made to learn what a disc holds -
+ * its tables, while it is classified - rather than to play it, which wants
+ * an answer soon more than every readable block.
+ *
+ * A copy-protected DVD carries sectors unreadable on purpose, some in the
+ * tables of title sets nobody plays: laser_read_blocks() there sends the
+ * drive away and back, tries again and narrows the failure down to the
+ * blocks at fault - a quarter of a minute a place on a drive slow to give
+ * up, which a classification cannot afford. libdvdread wants the table
+ * whole or not at all, and turns to its backup copy.
+ *
+ * So a chunk the disc fails here - a medium error, or no answer - is tried
+ * ONCE, and the blocks it failed on from where the drive stopped are
+ * RECORDED as they are, for every consumer of the token: not narrowed down,
+ * not sent again, not landed again. A drive's own retries are behind a
+ * medium error; a read that may have failed by chance is not worth its cost
+ * here. Refusals - a CSS-scrambled sector - are dealt with as by
+ * laser_read_blocks(), down to the refused block, which costs no seconds.
+ *
+ * Everything else is laser_read_blocks(): the return convention, the blocks
+ * already known not to read answered without the drive, the terminal
+ * statuses, and the abort check of the calling thread.
+ */
+int laser_read_blocks_probe(int token, uint32_t lba, int num_blocks,
                             uint8_t *buffer);
 
 /**

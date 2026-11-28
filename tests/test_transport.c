@@ -526,6 +526,13 @@ static void sense(void)
     CHECK(sent[OP_READ_10] == 2);
     CHECK(why.cause != LASER_FAILURE_MEDIUM);
 
+    begin("HARDWARE ERROR, timeout on logical unit: read again once, and "
+          "the disc's fault", reads_fail);
+    sense_key = 4, sense_asc = 0x3e, sense_ascq = 2;
+    CHECK(read_block(&why, 2) == LASER_ERR_IO);
+    CHECK(sent[OP_READ_10] == 2);
+    CHECK(why.cause == LASER_FAILURE_MEDIUM);
+
     begin("MEDIUM ERROR: read again once, and the disc's fault", reads_fail);
     sense_key = 3, sense_asc = 0x11, sense_ascq = 5;
     CHECK(read_block(&why, 2) == LASER_ERR_IO);

@@ -135,6 +135,12 @@
  * on the track asked for. */
 #define SCSI_ASC_NO_SEEK_COMPLETE       0x02
 
+/* Under HARDWARE ERROR, 3Eh/02h TIMEOUT ON LOGICAL UNIT: a drive giving up,
+ * after seconds of trying, on a sector a protection made unreadable - what
+ * other drives answer with a MEDIUM ERROR. */
+#define SCSI_ASC_LU_FAILURE             0x3e
+#define SCSI_ASCQ_LU_TIMEOUT            0x02
+
 #define SCSI_ASC_MEDIUM_NOT_PRESENT     0x3a
 /* The qualifiers under 3Ah, which the spin-up wait tells apart. 3Ah/02h, tray
  * OPEN, is a physical fact no command or wait changes. 3Ah/00h and 3Ah/01h

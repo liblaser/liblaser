@@ -763,6 +763,48 @@ static void landing_near_unreadable_blocks_is_skipped(void)
     CHECK(laser_unreadable_blocks(1, 20160, 1000) == 256);
 }
 
+static void probe_tries_once_and_records(void)
+{
+    check_case("a probe on a medium error: one command, the blocks recorded");
+    fresh_disc();
+    bad_mode = BAD_MEDIUM;
+    bad_lo = 3000;
+    bad_hi = 3004;
+
+    /* Neither landing again nor narrowing down: the chunk, as it failed. */
+    CHECK(laser_read_blocks_probe(1, 3000, 9, buffer) == LASER_ERR_IO);
+    CHECK(commands == 1);
+    CHECK(laser_unreadable_blocks(1, 3000, 100) == 9);
+
+    /* Asked again - libdvdread does - answered without the drive. */
+    commands = 0;
+    CHECK(laser_read_blocks_probe(1, 3000, 9, buffer) == LASER_ERR_IO);
+    CHECK(commands == 0);
+
+    check_case("a probe the drive does not answer: one command, recorded");
+    fresh_disc();
+    bad_mode = BAD_NO_ANSWER;
+    bad_lo = 3000;
+    bad_hi = 3001;
+    CHECK(laser_read_blocks_probe(1, 3000, 9, buffer) == LASER_ERR_IO);
+    CHECK(commands == 1);
+    CHECK(laser_unreadable_blocks(1, 3000, 100) == 9);
+
+    check_case("a probe in a stream: recorded as it failed, not skipped past");
+    fresh_disc();
+    bad_mode = BAD_MEDIUM;
+    bad_lo = 5000;
+    bad_hi = 5004;
+    CHECK(laser_read_blocks_probe(1, 4968, 32, buffer) == 32);
+    CHECK(laser_read_blocks_probe(1, 5000, 13, buffer) == LASER_ERR_IO);
+    CHECK(laser_unreadable_blocks(1, 5000, 1000) == 13);
+
+    check_case("a probe reading readable blocks");
+    fresh_disc();
+    CHECK(laser_read_blocks_probe(1, 7000, 32, buffer) == 32);
+    CHECK(recorded_ranges() == 0);
+}
+
 static void blocks_sent_before_a_medium_error_are_returned(void)
 {
     check_case("a medium error at the 17th block, the 16 before sent");
@@ -805,6 +847,7 @@ int main(void)
     lone_bad_blocks_stay_narrow();
     spots_in_a_stream_are_skipped();
     landing_near_unreadable_blocks_is_skipped();
+    probe_tries_once_and_records();
     blocks_sent_before_a_medium_error_are_returned();
 
     return check_result();

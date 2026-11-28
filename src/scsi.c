@@ -991,7 +991,9 @@ static laser_status_t scsi_cdb(int token, const uint8_t *cdb, int cdb_len,
         /* An unreadable sector: see LASER_READ_MAX_MEDIUM_ERRORS. The same
          * budget for a HARDWARE ERROR, which the drive answers after trying
          * as hard - but only a medium error is the disc's, for the caller
-         * to hold against the blocks. */
+         * to hold against the blocks, and a TIMEOUT ON LOGICAL UNIT, which
+         * a BD drive answered on a protected DVD's unreadable sectors where
+         * another drive answered a medium error. */
         if (is_read && (sense_key == SCSI_SENSE_KEY_MEDIUM_ERROR ||
                         sense_key == SCSI_SENSE_KEY_HARDWARE_ERROR) &&
             ++medium_errors >= max_medium_errors) {
@@ -1000,7 +1002,11 @@ static laser_status_t scsi_cdb(int token, const uint8_t *cdb, int cdb_len,
                  token, cdb[0], where, medium_errors, sense_key, asc, ascq);
             reason_logged = 1;
             result = LASER_ERR_IO;
-            if (why != NULL && sense_key == SCSI_SENSE_KEY_MEDIUM_ERROR) {
+            if (why != NULL &&
+                (sense_key == SCSI_SENSE_KEY_MEDIUM_ERROR ||
+                 (sense_key == SCSI_SENSE_KEY_HARDWARE_ERROR &&
+                  asc == SCSI_ASC_LU_FAILURE &&
+                  ascq == SCSI_ASCQ_LU_TIMEOUT))) {
                 why->cause = LASER_FAILURE_MEDIUM;
             }
             break;

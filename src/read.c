@@ -941,12 +941,18 @@ int laser_refused_for_good(int token, uint32_t lba)
  *                   above. The blocks before it are returned, and the
  *                   blocks already known not to read are answered without
  *                   the drive, as for any read.
+ * @param probe      whether the read is a probe, see laser_read_blocks_probe()
+ *                   in laser.h: a chunk the disc fails - a medium error, no
+ *                   answer - is tried once and recorded as it is, neither
+ *                   landed again, narrowed down, sent again nor skipped
+ *                   past. Refusals and the bridge are dealt with as for any
+ *                   read. Not with @p ahead.
  */
 static int read_chunked_entry(laser_entry_t *entry, int token, uint32_t lba,
                               int num_blocks, int block_size, int cdb_len,
                               build_read_cdb_fn build_cdb, const void *ctx,
                               uint8_t *buffer, const char *what, int refusals,
-                              int *invalid_field, int ahead)
+                              int *invalid_field, int ahead, int probe)
 {
     int blocks_done = 0;
 
@@ -1025,8 +1031,9 @@ static int read_chunked_entry(laser_entry_t *entry, int token, uint32_t lba,
                 token, cdb, cdb_len,
                 buffer + (size_t)blocks_done * block_size,
                 chunk * block_size, /* data_in = */ 1, &actual_len,
-                medium_split || ahead ? 1 : LASER_READ_MAX_MEDIUM_ERRORS,
-                ahead ? 1 : LASER_READ_MAX_RESETS,
+                medium_split || ahead || probe
+                ? 1 : LASER_READ_MAX_MEDIUM_ERRORS,
+                ahead || probe ? 1 : LASER_READ_MAX_RESETS,
                 &why);
 
         if (entry != NULL) {
@@ -1110,7 +1117,12 @@ static int read_chunked_entry(laser_entry_t *entry, int token, uint32_t lba,
                 const int left = chunk - sent;
                 const uint32_t stretch = stretch_before(entry, bad);
                 const char *where = NULL;
-                if (stretch != 0) {
+                if (probe) {
+                    /* A probe: the blocks that failed, as they are - see
+                     * laser_read_blocks_probe(). */
+                    blocks_done += sent;
+                    remember_unreadable(entry, token, bad, left);
+                } else if (stretch != 0) {
                     /* A damaged stretch met already: skipped - see "a
                      * damaged stretch is skipped" above. */
                     blocks_done += sent;
@@ -1213,10 +1225,15 @@ static int read_chunked_entry(laser_entry_t *entry, int token, uint32_t lba,
                  * From the first block the drive did not send: those it
                  * sent before stopping are returned, not lost with the
                  * rest of the chunk. */
-                const char *where = refusals
+                const char *where = refusals && !probe
                                   ? skip_at_once(entry, at + (uint32_t)sent, 0)
                                   : NULL;
-                if (where != NULL) {
+                if (probe) {
+                    /* A probe: the blocks not answered, as they are - see
+                     * laser_read_blocks_probe(). */
+                    remember_unreadable(entry, token, at + (uint32_t)sent,
+                                        chunk - sent);
+                } else if (where != NULL) {
                     /* Skipped at once - see "a read failing in a stream is
                      * skipped" above. */
                     skip_band(entry, token, at + (uint32_t)sent, chunk - sent,
@@ -1287,7 +1304,7 @@ static int read_chunked(int token, uint32_t lba, int num_blocks,
                         int block_size, int cdb_len,
                         build_read_cdb_fn build_cdb, const void *ctx,
                         uint8_t *buffer, const char *what, int refusals,
-                        int *invalid_field, int ahead)
+                        int *invalid_field, int ahead, int probe)
 {
     if (num_blocks <= 0) {
         return 0;
@@ -1296,7 +1313,7 @@ static int read_chunked(int token, uint32_t lba, int num_blocks,
     laser_entry_t *entry = laser_pin(token);
     int r = read_chunked_entry(entry, token, lba, num_blocks, block_size,
                                cdb_len, build_cdb, ctx, buffer, what,
-                               refusals, invalid_field, ahead);
+                               refusals, invalid_field, ahead, probe);
     laser_unpin(entry);
     return r;
 }
@@ -1319,14 +1336,24 @@ int laser_read_blocks(int token, uint32_t lba, int num_blocks,
                       uint8_t *buffer)
 {
     return read_chunked(token, lba, num_blocks, 2048, 10,
-                        build_read10_cdb, NULL, buffer, "blocks", 1, NULL, 0);
+                        build_read10_cdb, NULL, buffer, "blocks", 1, NULL, 0,
+                        0);
 }
 
 int laser_read_blocks_ahead(int token, uint32_t lba, int num_blocks,
                             uint8_t *buffer)
 {
     return read_chunked(token, lba, num_blocks, 2048, 10,
-                        build_read10_cdb, NULL, buffer, "blocks", 1, NULL, 1);
+                        build_read10_cdb, NULL, buffer, "blocks", 1, NULL, 1,
+                        0);
+}
+
+int laser_read_blocks_probe(int token, uint32_t lba, int num_blocks,
+                            uint8_t *buffer)
+{
+    return read_chunked(token, lba, num_blocks, 2048, 10,
+                        build_read10_cdb, NULL, buffer, "blocks", 1, NULL, 0,
+                        1);
 }
 
 /* Bytes 1 and 9 of READ CD, resolved from the sector kind before the loop
@@ -1430,7 +1457,7 @@ int laser_read_cd_blocks(int token, uint32_t lba, int num_blocks,
     int invalid_field = 0;
     int r = read_chunked(token, lba, num_blocks, block_size, 12,
                          build_read_cd_cdb, &ctx, buffer, "sectors", 0,
-                         &invalid_field, 0);
+                         &invalid_field, 0, 0);
 
     if (r == (int)LASER_ERR_REFUSED && invalid_field && audio &&
         ctx.expected_type != 0x00 && entry != NULL) {
@@ -1440,7 +1467,7 @@ int laser_read_cd_blocks(int token, uint32_t lba, int num_blocks,
         ctx.expected_type = 0x00;
         r = read_chunked(token, lba, num_blocks, block_size, 12,
                          build_read_cd_cdb, &ctx, buffer, "sectors", 0, NULL,
-                         0);
+                         0, 0);
     }
 
     laser_unpin(entry);
