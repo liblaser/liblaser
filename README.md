@@ -273,16 +273,6 @@ only thing crossing from `bot.c` into `usb.c` is the reset.
   carry. Making those discs play means giving libaacs the treatment libdvdcss
   got: a device handle routed through the contrib, plus the equivalent of the
   CSS session exclusion.
-- **Blu-ray menus.** Most commercial discs have [BD-J](#7-acronyms) menus,
-  which libbluray runs on a desktop [JVM](#7-acronyms) loaded from `libjvm.so`
-  — something Android does not have: ART is no such VM, runs dex rather than
-  Java classes, and has no `java.awt`. Such discs play without menus;
-  [HDMV](#7-acronyms) menus are not concerned. Keeping the menus when a disc's
-  entry points are HDMV was tried and abandoned, the first play often jumping
-  to a BD-J title. What remains is shipping an OpenJDK in a separate package,
-  as libaacs is (§2), provided HotSpot can live beside ART, or porting BD-J to
-  ART — both undertakings on the scale of this whole effort, and not on the
-  table.
 
 ### Dormant
 
