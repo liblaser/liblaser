@@ -196,6 +196,11 @@ typedef struct {
      * the stream on; farther, it lands - the start of a playback, a seek.
      * See in_stream() in read.c. Under learnt_lock. */
     uint32_t stream_end;
+    /* When stream_end last moved, on CLOCK_MONOTONIC in milliseconds: a
+     * stream left alone for LASER_STREAM_IDLE_MS - a pause, a player
+     * stopped - no longer carries on, its next read lands. Under
+     * learnt_lock. */
+    int64_t  stream_at_ms;
 
     /* Single blocks a READ(10) was refused on - a positional status, see
      * laser_status_is_positional() - with the status, and how many times:
@@ -409,6 +414,13 @@ typedef struct {
      * under io_lock, read without it. */
     atomic_int      wait_state;
 
+    /* Set when the last readiness wait ran out on a drive answering nothing
+     * at all - not even "not ready": one spinning up behind a bridge that
+     * does not answer meanwhile, a 152d:0583's taking over thirty seconds.
+     * laser_token_settle() waits for such a drive again, see settle_entry()
+     * in ready.c. Written and read under io_lock. */
+    int             wait_silent;
+
     /* Set once the drive has failed to answer GET EVENT STATUS NOTIFICATION
      * for the media class: laser_media_poll() then asks TEST UNIT READY. Not
      * locked: a poll that reads it stale asks the 4Ah once more. */
@@ -580,7 +592,9 @@ void laser_drop_media_events(laser_entry_t *entry);
 
 /**
  * On a token already registered, one TEST UNIT READY, then
- * laser_wait_until_ready() if the unit is not ready.
+ * laser_wait_until_ready() if the unit is not ready - for a drive whose
+ * last wait ran out, only if that wait and this command both went
+ * unanswered: a drive still spinning up in silence.
  *
  * The wait at registration does not cover a disc swapped while the device
  * stays registered - a paused playback holding it: the new disc may still be

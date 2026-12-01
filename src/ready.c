@@ -54,6 +54,14 @@
  * wait loop. Bounded against a device that would answer nothing else. */
 #define LASER_SPINUP_MAX_UNIT_ATTENTIONS 4
 
+/* A command the drive did not answer at all: no status, hence no sense -
+ * the sense key left at 0xff. Not a drive saying "not ready", which answers:
+ * one spinning up behind a bridge that answers nothing meanwhile. */
+static int unanswered(int rc, uint8_t sense_key)
+{
+    return rc != 0 && rc != BOT_FAIL_NO_DEVICE && sense_key == 0xff;
+}
+
 /* A shorter ceiling, for a drive answering 3Ah with a tray-closed or generic
  * qualifier, counted from the START STOP UNIT. Unlike "becoming ready", that
  * answer promises nothing - an empty tray gives it too - so it gets long
@@ -331,6 +339,9 @@ int laser_wait_until_ready(laser_entry_t *entry)
      * otherwise. Set again on every way out, since a poll may change it
      * while the wait sleeps. */
     entry->wait_state = LASER_WAIT_NOT_READY;
+    /* Set only by a wait that runs out on a poll left unanswered. */
+    entry->wait_silent = 0;
+    int last_unanswered = 0;
 
     /* Whether the drive said it was spinning up, for the device-gone report
      * below and the no-medium ceiling, and when it last said so. */
@@ -360,6 +371,7 @@ int laser_wait_until_ready(laser_entry_t *entry)
         uint8_t sense_key, asc, ascq;
         int rc = laser_test_unit_ready_locked(entry, &sense_key, &asc, &ascq);
         const int64_t now = laser_monotonic_ms_now();
+        last_unanswered = unanswered(rc, sense_key);
 
         if (rc == 0) {
             LOGI("token=%d: unit ready (attempt %d, %lldms)",
@@ -498,9 +510,12 @@ int laser_wait_until_ready(laser_entry_t *entry)
     }
 
     LOGW("token=%d: drive did not become ready after %lldms, proceeding "
-         "anyway", entry->token,
-         (long long)(laser_monotonic_ms_now() - started));
+         "anyway%s", entry->token,
+         (long long)(laser_monotonic_ms_now() - started),
+         last_unanswered ? " - it answers nothing, maybe still spinning up"
+                         : "");
     entry->wait_state = LASER_WAIT_NOT_READY;
+    entry->wait_silent = last_unanswered;
     pthread_mutex_unlock(&entry->io_lock);
     return 0;
 }
@@ -512,7 +527,14 @@ int laser_wait_until_ready(laser_entry_t *entry)
  *
  * A drive whose wait already ran out ("never became ready") is checked once
  * more but not waited for again: ready now, its state is ready; still not
- * ready, it keeps it - a new medium resets it too (laser_media_poll()). */
+ * ready, it keeps it - a new medium resets it too (laser_media_poll()).
+ *
+ * Except a drive that answered nothing, then and now: one spinning up
+ * behind a bridge that answers nothing meanwhile - a 152d:0583's took 34
+ * seconds, past the registration's ceiling, and the classification that
+ * followed found it silent and gave up, to classify it again once it
+ * answered. Waited for again here, where the wait runs on a published entry,
+ * outside the registry lock, and is given up when the caller stops. */
 static void settle_entry(laser_entry_t *entry, int token)
 {
     if (entry->device_gone || laser_is_cancelled(entry))
@@ -523,6 +545,8 @@ static void settle_entry(laser_entry_t *entry, int token)
     uint8_t sense_key = 0xff, asc = 0, ascq = 0;
     int rc = laser_test_unit_ready_locked(entry, &sense_key, &asc, &ascq);
     int loading = 0;
+    const int silent = was_not_ready && entry->wait_silent &&
+                       unanswered(rc, sense_key);
 
     if (rc != 0 && rc != BOT_FAIL_NO_DEVICE) {
         const medium_sense_t medium = laser_medium_sense(sense_key, asc, ascq);
@@ -562,10 +586,15 @@ static void settle_entry(laser_entry_t *entry, int token)
 
     if (rc == 0 && was_not_ready)
         LOGI("token=%d: drive ready now, after its wait ran out", token);
-    if (rc == 0 || rc == BOT_FAIL_NO_DEVICE || (was_not_ready && !loading))
+    if (rc == 0 || rc == BOT_FAIL_NO_DEVICE ||
+        (was_not_ready && !loading && !silent))
         return;
     if (loading)
         LOGI("token=%d: drive loading a disc now, after its wait ran out",
+             token);
+    if (silent)
+        LOGI("token=%d: drive still answering nothing after its wait ran "
+             "out - most likely still spinning up, waiting for it again",
              token);
 
     LOGI("token=%d: registered drive not ready - disc changed or still "

@@ -95,6 +95,14 @@
  * few MiB; farther, the drive lands somewhere new. 8 MiB. See in_stream(). */
 #define LASER_STREAM_GAP_BLOCKS 4096
 
+/* A stream left alone this long no longer carries on: its next read lands,
+ * and is waited for, sent again, landed again, rather than skipped. A pause,
+ * or a playback started after a classification: the drive may have spun
+ * down meanwhile, and a read going unanswered while it spins up again is not
+ * a damaged part of the disc. 20 s: far longer than a stream's reads ever
+ * leave between them. See in_stream(). */
+#define LASER_STREAM_IDLE_MS 20000
+
 /* Build the CDB for one chunk - the only thing the two public helpers below
  * do differently. */
 typedef void (*build_read_cdb_fn)(uint8_t *cdb, uint32_t lba, int blocks,
@@ -479,14 +487,19 @@ static uint32_t stretch_before(laser_entry_t *entry, uint32_t lba)
 }
 
 /* Whether a chunk at @p lba carries on the stream of reads - see
- * laser_entry_t::stream_end - rather than land somewhere new. */
+ * laser_entry_t::stream_end - rather than land somewhere new: near where it
+ * has got to, and not left alone for LASER_STREAM_IDLE_MS. */
 static int in_stream(laser_entry_t *entry, uint32_t lba)
 {
     pthread_mutex_lock(&entry->learnt_lock);
     const uint32_t end = entry->stream_end;
+    const int64_t at = entry->stream_at_ms;
     pthread_mutex_unlock(&entry->learnt_lock);
 
     if (end == 0) {
+        return 0;
+    }
+    if (laser_monotonic_ms_now() - at > LASER_STREAM_IDLE_MS) {
         return 0;
     }
     const uint32_t distance = lba > end ? lba - end : end - lba;
@@ -496,8 +509,11 @@ static int in_stream(laser_entry_t *entry, uint32_t lba)
 /* The stream of reads has got to @p end. */
 static void stream_reached(laser_entry_t *entry, uint32_t end)
 {
+    const int64_t now = laser_monotonic_ms_now();
+
     pthread_mutex_lock(&entry->learnt_lock);
     entry->stream_end = end;
+    entry->stream_at_ms = now;
     pthread_mutex_unlock(&entry->learnt_lock);
 }
 
@@ -508,6 +524,7 @@ static void stream_reached(laser_entry_t *entry, uint32_t end)
 static int band_skip(laser_entry_t *entry, uint32_t lba, int first)
 {
     uint64_t skip = (uint64_t)first;
+    const int64_t now = laser_monotonic_ms_now();
 
     pthread_mutex_lock(&entry->learnt_lock);
     if (entry->band_skip != 0 && lba >= entry->band_start &&
@@ -528,6 +545,7 @@ static int band_skip(laser_entry_t *entry, uint32_t lba, int first)
     entry->band_skip = (uint32_t)skip;
     /* Reading on after the skip carries the stream on. */
     entry->stream_end = entry->band_end;
+    entry->stream_at_ms = now;
     pthread_mutex_unlock(&entry->learnt_lock);
 
     return (int)skip;
@@ -907,6 +925,12 @@ int laser_refused_for_good(int token, uint32_t lba)
  * reader's read of the same blocks tries them again. A CD's sectors are
  * narrowed down wherever they are, a second of silence being worth the
  * commands.
+ *
+ * A STREAM LEFT ALONE LANDS AGAIN. A chunk carrying on a stream
+ * that had no read for LASER_STREAM_IDLE_MS - a playback paused, or started
+ * well after a classification - lands: the drive may have spun down
+ * meanwhile, and a read it leaves unanswered while it spins up again is
+ * tried again, not skipped as a damaged part of the disc.
  *
  * A BAND OF THE DISC IS CROSSED. Each of those skips doubles the one before
  * in the same band - see LASER_SKIP_BLOCKS - so that a band that does not
