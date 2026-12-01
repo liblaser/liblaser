@@ -1,6 +1,6 @@
 [![Release](https://img.shields.io/github/v/release/liblaser/liblaser)](https://github.com/liblaser/liblaser/releases/latest)
 [![Build: Meson](https://img.shields.io/badge/build-Meson-informational?logo=meson)](https://mesonbuild.com)
-https://img.shields.io/badge/platforms-Android%20%7C%20Linux-lightgrey
+<img src="https://img.shields.io/badge/platforms-Android%20%7C%20Linux-lightgrey" />
 [![CI](https://img.shields.io/github/actions/workflow/status/liblaser/liblaser/ci.yml?branch=master&label=CI)](https://github.com/liblaser/liblaser/actions/workflows/ci.yml)
 
 # LASER — Library for Accessing SCSI External Readers
