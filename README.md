@@ -7,8 +7,9 @@
 
 ## 1. Goal
 
-Let VLC for Android play optical discs — CD-Audio, Video CD, DVD-Video,
-DVD-Audio and Blu-ray — from a USB drive attached to the phone or Smart TV
+Let VLC for Android — and [Laser Media Player](https://github.com/liblaser/LaserMediaPlayer),
+a standalone player built on libVLC — play optical discs — CD-Audio, Video CD,
+DVD-Video, DVD-Audio and Blu-ray — from a USB drive attached to the phone or Smart TV
 Box, on unrooted stock Android, and on **any hardware that conforms to the
 applicable standards** rather than on a list of blessed models.
 
@@ -16,79 +17,15 @@ Android grants userspace access to a USB device as a file descriptor obtained
 through `UsbManager`. There is no block device, no mount point, and no
 `/dev/sr0`: everything VLC's optical stack normally relies on is absent. The
 work is therefore to give that stack a path to a drive it can only reach by
-sending [SCSI](#7-acronyms) command blocks over USB bulk endpoints itself.
+sending [SCSI](#6-acronyms) command blocks over USB bulk endpoints itself.
 
-## 2. User's manual
-
-### How to use
-
-*This assumes you use a **VLC for Android** build that includes this library and
-where all the related patches to libdvdcss, libdvdread, libdvdnav, libvlc and
-vlc-android have been applied.*
-
-**Play a disc.** Open the *Browse* tab, plug the drive in and grant the USB permission
-Android asks for. A tile appears per disc found, named after the disc. Tap it.
-
-**Several drives at once** each get their own tile, or tiles. Android asks a
-separate permission per drive, one dialog after the other, and the tiles keep
-a fixed order — they are sorted by the port a drive is plugged into, not by
-whichever permission you granted first, so they do not move around between
-launches.
-
-**Audio CDs** appear as one tile holding the disc's tracks.
-
-**Video CDs and Super Video CDs** appear as one tile each, named after the disc —
-many are labelled simply *VIDEOCD*, which is the label the disc itself carries.
-
-**DVD-Video discs** offer two tiles. One with the disc's own menus, one labelled
-*(No menus)* that starts the first title directly. Use the second when a
-disc's menus do not respond, or to skip straight to the main feature.
-
-**DVD-Audio discs** appear as one tile. Most of them are *universal* discs
-carrying a video version of the same album alongside the audio one, and those
-get two tiles with the same name: the one with a **music** icon plays the
-audio side, the one with a **film** icon plays the video side.
-
-**Blu-rays** appear as one tile. An unencrypted volume plays as-is. A
-commercial one needs [AACS](#7-acronyms). To enable it, you need to:
-- Install `libaacs-provider.apk`, a separate application holding nothing but
-  `libaacs.so.0`;
-- Place `KEYDB.cfg` at `/sdcard/aacs/KEYDB.cfg` and grant VLC *All files
-  access* (Android 11 and later).
-
-Most commercial Blu-rays play their main film directly, without menus: their
-menus are written in Java ([BD-J](#7-acronyms)), which VLC cannot run on Android
-(§5).
-
-**Unplugging** is safe at any time: playback stops within a couple of seconds,
-with an error, and the tile disappears.
-
-### Troubleshooting
-
-**In case of stuttering DVD playback,** especially on older ARM devices, set hardware
-acceleration to `Automatic` or `Disabled`.
-
-**If nothing happens when you plug the drive in** — no permission dialog, no
-tile — the usual cause is power rather than software. An optical drive draws
-more than most phones and TV boxes are willing to supply over an OTG port, and
-an underpowered one either never enumerates or spins up, clicks and drops off
-the bus. Use a powered USB hub, or a Y-cable with its own supply, and check
-whether the drive has an external power input of its own.
-
-**If a disc plays but stutters, suspect the power again before anything else.**
-Same as above: the drive could be underpowered and silently retry read attempts.
-
-**When something does not play.** The log tag is `Laser` for the transport and
-`VLC/LaserDrive` for the Android side; every transport line carries the drive's
-`vid:pid:bcd`, which is what a hardware bug report needs.
-
-## 3. Approach
+## 2. Approach
 
 Four decisions shape everything else.
 
 **The fd is the token.** The descriptor Kotlin obtains from
 `UsbDeviceConnection.getFileDescriptor()` is carried, as a decimal number
-inside an [MRL](#7-acronyms), all the way down to the transport, where it identifies the
+inside an [MRL](#6-acronyms), all the way down to the transport, where it identifies the
 device in a small registry. No parallel handle type, no registration call from
 the Java side, no lifecycle to keep in sync. It stays an ordinary argument the
 whole way down: each library between the MRL and the transport takes it as the
@@ -104,7 +41,7 @@ device registry (`registry.c`), the USB interface and endpoint discovery
 layer (`scsi.c`, with `ready.c`, `read.c` and `medium.c` beside it) and the
 identification of the disc in the drive (`disc.c`) — one file per concern.
 The VLC access module, libdvdcss, libdvdread/libdvdnav and the CD-Audio module
-all reach the drive through it. Retry policy, [LUN](#7-acronyms) selection, sense-code
+all reach the drive through it. Retry policy, [LUN](#6-acronyms) selection, sense-code
 interpretation, error semantics and the record of the blocks a disc will not
 give exist once. libbluray is the one consumer
 that needs none of it: it reads through the access module's stream.
@@ -116,14 +53,19 @@ the desk. Interface and endpoints are resolved from the configuration
 descriptor instead of assuming interface 0; `GET MAX LUN` stalling is treated
 as the class specification says it must be; transfer size is negotiated
 downwards at runtime instead of being fixed at a value safe for the worst
-bridge. Per-device workarounds remain possible — every log line carries
+bridge. The deviations met so far — a status phase stalled before every CSW,
+a status sent in place of the data, data left queued by the drive's previous
+owner — are handled generically, as Linux's usb-storage handles them, and
+logged once. Per-device workarounds remain possible — every log line carries
 `vid:pid:bcd` — but none has been needed so far.
 
 **VLC's architecture is the frame, not an obstacle.** Everything here is an
 ordinary module with a capability and a shortcut, selected by an ordinary MRL
-and built by the existing contrib and autotools machinery. Nothing
-short-circuits libVLC to reach the Java side: **this project adds no new JNI
-call at all.** The constraint is load-bearing — the fd travels inside an MRL
+and built by the existing contrib and build machinery. Nothing
+short-circuits libVLC to reach the Java side: **the VLC for Android
+integration adds no new JNI call at all.** Laser Media Player, a standalone
+application, is the exception: it polls the drive for media changes through
+liblaser directly, from its own JNI file. The constraint is load-bearing — the fd travels inside an MRL
 because an MRL is a string libVLC already carries end to end, and the
 connection's lifetime is reconciled from events libVLC already emits. It
 also decides what does *not* get written: where a behaviour is missing it is
@@ -131,12 +73,12 @@ added in the shape VLC already uses, in the module that owns it, rather than
 routed around from outside — hence the small, local patches to `cdda.c`,
 `dvdread.c`, `libdvdcss`, `libdvdread` and `libdvdnav`.
 
-## 4. Architecture
+## 3. Architecture
 
 ### Global architecture
 
 ```
-        Kotlin (VLC-Android)  —  opens the drive, owns the fd
+        Kotlin (VLC-Android or Laser Media Player)  —  opens the drive, owns the fd
           │
           │   the fd travels inside the MRL
           v
@@ -208,17 +150,20 @@ which of the three paths above is taken:
 ```
 
 **Read downwards and the vocabulary changes once per box.** `disc.c` speaks
-filesystems and knows no [CDB](#7-acronyms); the SCSI layer speaks CDBs and sense keys and knows no
-[CBW](#7-acronyms); `bot.c` speaks CBW, data, [CSW](#7-acronyms) and knows no sense code and no retry;
+filesystems and knows no [CDB](#6-acronyms); the SCSI layer speaks CDBs and sense keys and knows no
+[CBW](#6-acronyms); `bot.c` speaks CBW, data, [CSW](#6-acronyms) and knows no sense code and no retry;
 `usb.c` speaks descriptors and endpoints and never builds a command at all.
 
 **The SCSI layer is four files around one primitive.** `scsi.c` holds what
 every command needs — sense classification, the retry policy of
 `laser_scsi_cdb()`, the abort check — and the three above it build on it:
 `ready.c` brings a drive up (the LUN probe at registration, the tray unlock,
-the bounded wait for the medium, again on `laser_token_settle()`), `read.c`
-cuts a read into transfers the bridge accepts and remembers the blocks that do
-not read, and `medium.c` answers about the disc in the tray: media poll, lock,
+the bounded wait for the medium, again on `laser_token_settle()` — and once
+more there for a drive still answering nothing when its wait ran out),
+`read.c` cuts a read into transfers the bridge accepts, tells a stream from a
+read that lands — after a seek, or on a stream left idle for 20 seconds,
+which waits for the drive — and skips and remembers the stretches that do not
+read, and `medium.c` answers about the disc in the tray: media poll, lock,
 eject, capacity, DVD region. What they share and nothing else needs — the
 sense codes, the commands below the retries — is in `scsi_internal.h`.
 
@@ -238,32 +183,35 @@ takes its blocks from the access module's stream and needs no token.
 libaacs has no edge either, for a different reason: its Android
 patch is `dirs_android.c` alone, which decides where `KEYDB.cfg` is read from
 and where the key cache is written — a storage-location problem that exists on
-Android whether or not a USB drive is involved, and one that touches no [MMC](#7-acronyms)
+Android whether or not a USB drive is involved, and one that touches no [MMC](#6-acronyms)
 code. `aacs.c` is untouched and still opens a drive by *path*, through
 `mmc_open()`, which is exactly what a `UsbDeviceConnection` fd cannot provide.
 Giving it the treatment libdvdcss got would add the same two edges as
 libdvdcss has — `registry.c` for a session bracket, `scsi.c` for the Volume ID
-and the rest of the handshake — and that is the work §5 describes, not
+and the rest of the handshake — and that is the work §4 describes, not
 something the drawing above is missing.
 
 **`registry.c` is not a layer in that stack** — it sits beside it, and every
 box reads the entry it owns. It is also the only thing that runs the stack out
 of order: registration is not a separate public call but the first
 `laser_acquire()` on an unknown token, which resolves the endpoints through
-`usb.c` and then probes the logical unit through `ready.c`, skipping the two
-boxes in between. Everything after that goes down the stack normally.
+`usb.c`, resets the Bulk-Only state machine, then probes the logical unit and
+waits for the medium through `ready.c`, skipping the two boxes in between. 
+Everything after that goes down the stack normally.
 
-**Two edges do not point downwards, and both are deliberate.** The SCSI layer
-calls `laser_lookup()` on *every* command rather than holding the entry it was given,
-so that a device torn down between two commands is discovered at the next one
-instead of dereferenced. And `bot.c` calls `laser_mass_storage_reset()` in
+**Two edges do not point downwards, and both are deliberate.** Every public
+call looks its token up again in `registry.c` — `laser_pin()`, released when
+the call returns — rather than holding the entry it was given, so that a
+device torn down between two calls is discovered at the next one instead of
+dereferenced; the teardown raises a cancellation that the calls in flight
+check, and waits for their pins to go. And `bot.c` calls `laser_mass_storage_reset()` in
 `usb.c` directly, for Reset Recovery: that request is a class request on the
 interface rather than a command on the bulk pipes, so it belongs to the USB
 layer, beside the registration and teardown that use it too. Note what that
 arrow does *not* carry: `bot.c`'s bulk transfers go straight to libusb, so the
 only thing crossing from `bot.c` into `usb.c` is the reset.
 
-## 5. Remaining work
+## 4. Remaining work
 
 ### Functional
 
@@ -277,7 +225,7 @@ only thing crossing from `bot.c` into `usb.c` is the reset.
 ### Dormant
 
 - **Layer break awareness.** `READ DVD STRUCTURE` format `00h` gives the layer
-  break address and the [PTP](#7-acronyms)/[OTP](#7-acronyms) direction of a dual-layer disc. Aligning
+  break address and the [PTP](#6-acronyms)/[OTP](#6-acronyms) direction of a dual-layer disc. Aligning
   windows so they do not straddle it would avoid a mechanical seek per
   crossing. With the drive idle 95% of the time, this is theoretical.
 - **Recovery of refusals recorded before a successful authentication.** A
@@ -301,7 +249,7 @@ only thing crossing from `bot.c` into `usb.c` is the reset.
   handling of a true mixed-mode disc is ambiguous enough (play the audio
   tracks? mount the data track?) that guessing would be worse.
 
-## 6. Reference documents
+## 5. Reference documents
 
 ### Platform — how the descriptor arrives
 
@@ -312,7 +260,7 @@ only thing crossing from `bot.c` into `usb.c` is the reset.
 
 ### Transport — how to talk to the drive
 
-- **USB Mass Storage Class — Bulk-Only Transport ([BBB](#7-acronyms)), rev 1.0** — CBW/CSW
+- **USB Mass Storage Class — Bulk-Only Transport ([BBB](#6-acronyms)), rev 1.0** — CBW/CSW
   framing, the thirteen host/device data-transfer cases, stall recovery, Reset
   Recovery, Phase Error semantics. Governs `bot.c`, and the interface and
   endpoint discovery and Mass Storage Reset in `usb.c`.
@@ -321,11 +269,11 @@ only thing crossing from `bot.c` into `usb.c` is the reset.
 - **USB Mass Storage Class Specification Overview, rev 1.4** — subclass and
   protocol code assignments; what makes an interface the mass-storage one.
   <https://www.usb.org/sites/default/files/Mass_Storage_Specification_Overview_v1.4_2-19-2010.pdf>
-- **[INCITS](#7-acronyms) [T10](#7-acronyms) MMC / [SPC](#7-acronyms) / [SBC](#7-acronyms)** — the SCSI command set itself: `READ(10)` and
+- **[INCITS](#6-acronyms) [T10](#6-acronyms) MMC / [SPC](#6-acronyms) / [SBC](#6-acronyms)** — the SCSI command set itself: `READ(10)` and
   `READ CD`, `READ TOC`, `REPORT KEY` / `SEND KEY`, `READ DISC STRUCTURE`
   (`READ DVD STRUCTURE` in earlier editions, and the command that would carry
   a BD Volume ID), `GET CONFIGURATION`, `REQUEST SENSE`, and the sense key /
-  [ASC](#7-acronyms) / [ASCQ](#7-acronyms) tables. Working drafts are freely downloadable; ratified INCITS
+  [ASC](#6-acronyms) / [ASCQ](#6-acronyms) tables. Working drafts are freely downloadable; ratified INCITS
   editions are not, and the final draft matches the published text for our
   purposes. Pin a revision when citing: the project relies on MMC-3 or later.
   <https://www.t10.org/drafts.htm>
@@ -337,10 +285,10 @@ only thing crossing from `bot.c` into `usb.c` is the reset.
 ### Content protection
 
 - **AACS — *Advanced Access Content System*, Common Cryptographic Elements**
-  — the specification libaacs implements: Volume ID, Media Key Block, [VUK](#7-acronyms),
+  — the specification libaacs implements: Volume ID, Media Key Block, [VUK](#6-acronyms),
   and the fact that the Volume ID is obtained by an MMC command and not read
   from the filesystem, which is the whole reason a key database and a drive
-  handshake are two separate paths (§5).
+  handshake are two separate paths (§4).
   <https://aacsla.com/specifications/>
 - **Android storage** — scoped storage, primary shared storage, and
   `MANAGE_EXTERNAL_STORAGE`. What decides where a key database can live on a
@@ -362,7 +310,7 @@ only thing crossing from `bot.c` into `usb.c` is the reset.
 - **ECMA-167, *Volume and file structure … non-sequential recording*** (3rd ed.;
   ISO/IEC 13346) — the normative base for UDF. Free.
   <https://ecma-international.org/publications-and-standards/standards/ecma-167/>
-- **[OSTA](#7-acronyms) UDF** — 1.02 is the profile a DVD-Video actually requires, in
+- **[OSTA](#6-acronyms) UDF** — 1.02 is the profile a DVD-Video actually requires, in
   UDF/ISO 9660 bridge form, which is why an ECMA-119 (ISO 9660) structure is
   present on the same volume; a BD-ROM requires 2.50. Both are what libudfread
   implements, and libbluray reads a BD volume through it, on top of the access
@@ -386,7 +334,7 @@ only thing crossing from `bot.c` into `usb.c` is the reset.
   anyone extending beyond identification — the `ENTRIES` and `LOT` structures
   in particular are described nowhere else.
 
-## 7. Acronyms
+## 6. Acronyms
 
 | Acronym      | Meaning |
 | ------------ | ------- |
