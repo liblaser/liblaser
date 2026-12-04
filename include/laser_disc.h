@@ -21,7 +21,7 @@
  * Inc., 51 Franklin Street, Fifth Floor, Boston MA 02110-1301, USA.
  *****************************************************************************
  * Identifies the disc loaded in a registered laser device: audio CD, Video
- * CD, DVD, Blu-ray, or unknown.
+ * CD, DVD, Blu-ray, data disc, or unknown.
  *
  * Nothing here depends on libudfread's headers: the UDF walk is an
  * implementation detail of disc.c, and a vendored dependency does not belong
@@ -50,8 +50,9 @@ extern "C" {
 #define LASER_DISC_TITLE_MAX 256
 
 typedef enum {
-    /** Not recognised: a data disc, an empty drive or a read failure alike.
-     * laser_disc_t::state says which of these it is. */
+    /** Not recognised: a disc with no file system read here, an empty drive
+     * or a read failure alike. laser_disc_t::state says which of these it
+     * is. */
     LASER_DISC_UNKNOWN = 0,
 
     LASER_DISC_CD_AUDIO,
@@ -61,6 +62,11 @@ typedef enum {
     LASER_DISC_BD_VIDEO,
     LASER_DISC_VCD,
     LASER_DISC_SVCD,
+
+    /** A file system holding none of the layouts above: a burned disc of
+     * files, read through laser_fs.h. Since 0.4.0; a consumer built against
+     * an older laser_disc.h receives it as a value it has no case for. */
+    LASER_DISC_DATA,
 } laser_disc_kind_t;
 
 /** Whether there was a medium to identify, for a LASER_DISC_UNKNOWN answer:
@@ -68,8 +74,8 @@ typedef enum {
  * not answering. */
 typedef enum {
     /** The drive answered ready: a medium is in, and laser_disc_t::kind says
-     * what it is - LASER_DISC_UNKNOWN for a data disc, or one that could not
-     * be read. The value of every identified disc. */
+     * what it is - LASER_DISC_UNKNOWN for one that could not be read, or
+     * holds nothing read here. The value of every identified disc. */
     LASER_DISC_STATE_PRESENT = 0,
 
     /** No medium, tray closed: an empty drive - or one that could not read
@@ -95,8 +101,10 @@ typedef struct {
      * a Video CD or Super Video CD, ISO9660's Volume Identifier with its
      * padding trimmed, and often just VIDEOCD; one that is not printable ASCII
      * is reported empty, since the field records no encoding to convert from.
-     * For an audio CD, always empty: a Red Book disc has no filesystem, and a
-     * name for it comes from CD-TEXT or a metadata service.
+     * For a data disc, UDF's Logical Volume Identifier when it carries UDF,
+     * otherwise ISO9660's, as for a Video CD. For an audio CD, always empty:
+     * a Red Book disc has no filesystem, and a name for it comes from
+     * CD-TEXT or a metadata service.
      *
      * Empty is not an error: callers fall back to a name of their own. */
     char volume_id[LASER_DISC_VOLUME_ID_MAX];
@@ -147,7 +155,10 @@ typedef struct {
  *      magic, the Audio zone by /AUDIO_TS/AUDIO_TS.IFO and its
  *      "DVDAUDIO-AMG" magic, BD-Video by /BDMV/index.bdmv. A disc with both
  *      DVD zones is LASER_DISC_DVD_UNIVERSAL. On a BD-Video, the title is
- *      read on the same open filesystem.
+ *      read on the same open filesystem;
+ *   5. a UDF or ISO9660 volume found on the way but holding none of these
+ *      layouts: LASER_DISC_DATA. A DVD or a BD without UDF is looked at for
+ *      ISO9660 at its start.
  *
  * When the medium is unknown, step 3 runs after step 4 rather than before,
  * DVDs being the likelier answer there.

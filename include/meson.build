@@ -1,4 +1,5 @@
-# liblaser's public headers: laser.h, laser_disc.h, and laser_version.h
+# liblaser's public headers: laser.h, laser_disc.h, laser_fs.h, and
+# laser_version.h
 # generated here. Installed directly in the include directory, not in a
 # subdirectory: the consumers - VLC's laser and cdrom.c, libdvdcss - include
 # <laser.h> through the contrib prefix's include path, not through
@@ -19,7 +20,7 @@ configure_file(
     install: true,
     install_dir: get_option('includedir'))
 
-install_headers('laser.h', 'laser_disc.h')
+install_headers('laser.h', 'laser_disc.h', 'laser_fs.h')
 
 # This directory and its counterpart in the build directory, where
 # laser_version.h is generated: everything a consumer may include, and nothing

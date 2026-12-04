@@ -1,3 +1,6 @@
+2026-XX-XX: version 0.4.0
+    - Add a filesystem API for data discs
+
 2026-12-01: version 0.3.3
     - Add laser_scsi_cdb_once(), when a query may take too long and is not worth waiting for
     - Improve skipping of a disc's unreadable area

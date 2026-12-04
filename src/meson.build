@@ -1,8 +1,8 @@
 # liblaser's own code, its symbol confinement, and what is installed for its
 # consumers: liblaser.a and liblaser.pc.
 
-# Everything this library promises, and nothing else: the union of laser.h and
-# laser_disc.h. A function added to either and forgotten here does not fail to
+# Everything this library promises, and nothing else: the union of laser.h,
+# laser_disc.h and laser_fs.h. A function added to either and forgotten here does not fail to
 # build, it fails to link in whoever calls it - confine.py checks both
 # directions, but this is the one list to update.
 laser_public_symbols = [
@@ -33,6 +33,12 @@ laser_public_symbols = [
     'laser_media_eject',
     'laser_media_generation',
     'laser_set_speed',
+    'laser_fs_open',
+    'laser_fs_close',
+    'laser_fs_type',
+    'laser_fs_list',
+    'laser_fs_list_free',
+    'laser_fs_file',
 ]
 
 # Our own code, with warnings - the vendored targets are not ours to keep
@@ -52,6 +58,7 @@ laser_internal = static_library('laser-own',
         'read.c',
         'medium.c',
         'disc.c',
+        'fs.c',
     ),
     include_directories: [laser_public_inc, include_directories('.'),
                           libusb_inc, libudfread_inc],

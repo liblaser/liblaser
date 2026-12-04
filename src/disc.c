@@ -585,18 +585,23 @@ static void bdmt_read_title(udfread *udf, int token, const char *const *langs,
 
 /** Mounts the medium's UDF filesystem once and answers every UDF question
  * from it: a DVD kind, BD-Video, or LASER_DISC_UNKNOWN for no UDF or none of
- * those layouts on it. Fills volume_id (LASER_DISC_VOLUME_ID_MAX bytes) when
- * something was recognised, and title (LASER_DISC_TITLE_MAX bytes) for a
+ * those layouts on it. Fills volume_id (LASER_DISC_VOLUME_ID_MAX bytes)
+ * whenever the volume mounted, and title (LASER_DISC_TITLE_MAX bytes) for a
  * BD-Video. Mounting is the expensive part; each probe after it is a path
  * lookup, plus a 12-byte read where the lookup hits.
+ *
+ * *mounted says whether there was a UDF volume at all: one holding none of
+ * those layouts makes a data disc.
  *
  * Order: the Video zone first, as the commonest. If present, the Audio zone
  * too, since a universal disc has both. If absent, BD-Video before the Audio
  * zone, so that a Blu-ray pays no lookup for a zone it cannot have. */
 static laser_disc_kind_t detect_udf_disc(int token, const char *const *langs,
-                                         char *volume_id, char *title)
+                                         char *volume_id, char *title,
+                                         bool *mounted)
 {
     laser_disc_kind_t kind = LASER_DISC_UNKNOWN;
+    *mounted = false;
 
     struct scsi_block_input sbi = {
             .base = { .close = NULL, .read = udf_read_cb, .size = udf_size_cb },
@@ -622,6 +627,8 @@ static laser_disc_kind_t detect_udf_disc(int token, const char *const *langs,
     }
     else
     {
+        *mounted = true;
+
         bool has_video = udf_zone_present(udf, &sbi, UDF_VIDEO_ZONE_IFO,
                                           UDF_VIDEO_ZONE_MAGIC);
         LOGI("token=%d: UDF volume opened, %s: %s", token,
@@ -657,14 +664,12 @@ static laser_disc_kind_t detect_udf_disc(int token, const char *const *langs,
             }
         }
 
-        if (kind != LASER_DISC_UNKNOWN)
-        {
-            const char *vol_id = udfread_get_volume_id(udf);
-            if (vol_id != NULL)
-                copy_utf8(volume_id, LASER_DISC_VOLUME_ID_MAX, vol_id);
-            else
-                volume_id[0] = '\0';
-        }
+        /* For a data disc too: its label is the name it is shown by. */
+        const char *vol_id = udfread_get_volume_id(udf);
+        if (vol_id != NULL)
+            copy_utf8(volume_id, LASER_DISC_VOLUME_ID_MAX, vol_id);
+        else
+            volume_id[0] = '\0';
     }
 
     udfread_close(udf);
@@ -834,13 +839,20 @@ static bool iso_volume_id_is_printable_ascii(const uint8_t *p, unsigned len)
 
 /** Walks the ISO9660 filesystem once for both Video CD kinds: LASER_DISC_VCD,
  * LASER_DISC_SVCD, or LASER_DISC_UNKNOWN. Fills volume_id
- * (LASER_DISC_VOLUME_ID_MAX bytes) when something was recognised. VCD is
- * tried first only because it is the commoner; a disc cannot be both. */
+ * (LASER_DISC_VOLUME_ID_MAX bytes) when something was recognised - and for
+ * a volume that is no Video CD, only if volume_id is still empty: a UDF
+ * label found before is the better name of a data disc. VCD is tried first
+ * only because it is the commoner; a disc cannot be both.
+ *
+ * *present says whether there was an ISO9660 volume at all: one that is no
+ * Video CD makes a data disc. */
 static laser_disc_kind_t detect_iso_video(int token, uint32_t track_lba,
-                                          char *volume_id)
+                                          char *volume_id, bool *present)
 {
     const iso_ctx_t iso = { .token = token, .base = track_lba };
     const iso_ctx_t *ctx = &iso;
+
+    *present = false;
 
     uint8_t pvd[ISO_SECTOR_SIZE];
     if (!iso_read_sector(ctx, ctx->base + ISO_PVD_LBA, pvd))
@@ -858,6 +870,8 @@ static laser_disc_kind_t detect_iso_video(int token, uint32_t track_lba,
 
     if (root_len == 0)
         return LASER_DISC_UNKNOWN;
+
+    *present = true;
 
     static const struct {
         const char *dir;
@@ -893,7 +907,8 @@ static laser_disc_kind_t detect_iso_video(int token, uint32_t track_lba,
         }
     }
 
-    if (kind == LASER_DISC_UNKNOWN)
+    /* A data disc's label does not replace one found before. */
+    if (kind == LASER_DISC_UNKNOWN && volume_id[0] != '\0')
         return LASER_DISC_UNKNOWN;
 
     /* Volume Identifier: 32 bytes at offset 40, padded with spaces rather
@@ -1043,6 +1058,7 @@ static const char *laser_disc_kind_name(laser_disc_kind_t kind)
         case LASER_DISC_BD_VIDEO:      return "BD-Video";
         case LASER_DISC_VCD:           return "Video CD";
         case LASER_DISC_SVCD:          return "Super Video CD";
+        case LASER_DISC_DATA:          return "data disc";
         case LASER_DISC_UNKNOWN:       break;
     }
     return "unknown";
@@ -1119,26 +1135,57 @@ void laser_disc_identify_lang(int token, const char *const *langs,
     /* On a known CD, the ISO9660 walk first: a Video CD is the likeliest
      * video disc there, and the walk is cheaper than a UDF mount. UDF still
      * follows, for a DVD-Video burned on a CD. On an unknown medium the
-     * order is reversed, DVDs being likelier. Each detector writes
-     * out->volume_id only when it recognises something, so a miss leaves the
-     * empty label for the next one. */
+     * order is reversed, DVDs being likelier. A detector that recognises
+     * its layout writes out->volume_id; one that finds only a file system
+     * writes it too - UDF's label over ISO9660's, never the reverse - for a
+     * data disc, should nothing else be recognised. */
+    bool has_iso = false, has_udf = false;
+
     if (medium == MEDIUM_CD && toc == CD_TOC_DATA)
     {
-        out->kind = detect_iso_video(token, track_lba, out->volume_id);
+        out->kind = detect_iso_video(token, track_lba, out->volume_id,
+                                     &has_iso);
         if (out->kind != LASER_DISC_UNKNOWN)
             goto done;
     }
 
-    out->kind = detect_udf_disc(token, langs, out->volume_id, out->title);
+    out->kind = detect_udf_disc(token, langs, out->volume_id, out->title,
+                                &has_udf);
     if (out->kind != LASER_DISC_UNKNOWN)
         goto done;
 
-    if (medium == MEDIUM_UNKNOWN && toc == CD_TOC_DATA)
-        out->kind = detect_iso_video(token, track_lba, out->volume_id);
+    /* ISO9660 after UDF: for a Video CD on a medium the drive would not
+     * name, and for a data DVD or BD carrying no UDF - a few old burners
+     * wrote ISO9660 alone - at the start of the disc. */
+    if ((medium == MEDIUM_UNKNOWN && toc == CD_TOC_DATA) ||
+        (!has_udf && (medium == MEDIUM_DVD || medium == MEDIUM_BD)))
+    {
+        out->kind = detect_iso_video(token, track_lba, out->volume_id,
+                                     &has_iso);
+        if (out->kind != LASER_DISC_UNKNOWN)
+            goto done;
+    }
+
+    /* Last: a file system holding none of the layouts above. Its files are
+     * read through laser_fs.h. */
+    if (has_udf || has_iso)
+        out->kind = LASER_DISC_DATA;
+    else
+        out->volume_id[0] = '\0';
 
 done:
     LOGI("token=%d: identified as %s, volume id \"%s\", title \"%s\"", token,
          laser_disc_kind_name(out->kind), out->volume_id, out->title);
+}
+
+uint32_t laser_first_data_lba(int token)
+{
+    uint32_t lba = 0;
+    const medium_t medium = read_medium(token);
+
+    if (medium == MEDIUM_CD || medium == MEDIUM_UNKNOWN)
+        read_cd_toc(token, &lba);
+    return lba;
 }
 
 void laser_disc_identify(int token, laser_disc_t *out)

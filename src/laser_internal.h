@@ -649,6 +649,14 @@ typedef enum {
  */
 laser_family_t laser_medium_family(int token);
 
+/**
+ * Where the ISO 9660 volume of the disc in the drive is looked for: the
+ * start of the first data track of a CD, from READ TOC, 0 on a DVD or a BD -
+ * and on a CD with no data track, or a drive that would not say. One GET
+ * CONFIGURATION, and READ TOC on a CD. In disc.c, for fs.c.
+ */
+uint32_t laser_first_data_lba(int token);
+
 /** Answers of laser_probe_lun(). */
 enum {
     /** INQUIRY says direct-access block device. Not an optical drive. */

@@ -1,12 +1,12 @@
 # liblaser - Library for Accessing SCSI External Readers.
 #
 # Builds liblaser.a, a static archive with a single member exporting exactly
-# the public API, and installs it with laser.h, laser_disc.h, laser_version.h
-# and liblaser.pc.
+# the public API, and installs it with laser.h, laser_disc.h, laser_fs.h,
+# laser_version.h and liblaser.pc.
 #
 # Layout:
 #   include/            - the public headers; include/meson.build
-#   src/                - registry.c / usb.c / bot.c / disc.c, the SCSI layer
+#   src/                - registry.c / usb.c / bot.c / disc.c / fs.c, the SCSI layer
 #                         scsi.c / ready.c / read.c / medium.c, and the
 #                         internal headers; src/meson.build
 #   contrib/libusb/     - vendored libusb 1.0.30, a complete upstream release
@@ -14,9 +14,9 @@
 #                         configure; its Android config.h is the one upstream
 #                         ships at contrib/libusb/android/config.h for its own
 #                         ndk-build, which is why the whole tree is vendored.
-#   contrib/libudfread/ - vendored libudfread, used by src/disc.c. udfread.c
-#                         only includes config.h behind HAVE_CONFIG_H, which is
-#                         never defined here.
+#   contrib/libudfread/ - vendored libudfread, used by src/disc.c and
+#                         src/fs.c. udfread.c only includes config.h behind
+#                         HAVE_CONFIG_H, which is never defined here.
 #   tools/confine.py    - the symbol confinement step, see src/meson.build.
 #   tests/              - the tests, against simulated devices: built with
 #                         -Dtests=true, see tests/meson.build.
@@ -25,7 +25,7 @@
 # rather than given a meson.build of their own.
 
 project('liblaser', 'c',
-    version: '0.3.3',
+    version: '0.4.0',
     license: 'LGPL-2.1-or-later',
     meson_version: '>= 0.60.0',
     # GNU C11: _Static_assert in bot.c, and ##__VA_ARGS__ in LOG_QUIRK().
@@ -67,9 +67,10 @@ libusb_internal = static_library('laser-libusb',
     override_options: ['warning_level=0'],
     install: false)
 
-# Vendored libudfread. Not default_blockinput.c (src/disc.c supplies its own
-# SCSI-backed block input) and not udfread-version.c (only referenced when
-# HAVE_UDFREAD_VERSION_H is defined, by libudfread's own build).
+# Vendored libudfread. Not default_blockinput.c (src/disc.c and src/fs.c
+# supply their own SCSI-backed block input) and not udfread-version.c (only
+# referenced when HAVE_UDFREAD_VERSION_H is defined, by libudfread's own
+# build).
 libudfread_internal = static_library('laser-udfread',
     files(
         'contrib/libudfread/src/udfread.c',
