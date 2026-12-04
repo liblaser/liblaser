@@ -6,13 +6,13 @@
 # is configured for Android. Where that does not build, the tests alone do:
 #
 #   meson compile -C <builddir> test_transport test_read test_registry \
-#                               test_udf_window test_identify
+#                               test_udf_window test_identify test_fs
 #   meson test -C <builddir> --no-rebuild
 #
 # Each program includes the source files it tests, so as to reach what they
 # keep to themselves, and supplies the functions those files call in the
 # layer below - libusb, the command layer, libudfread - as a simulation of
-# it. None links liblaser or libusb, and one only links libudfread: of the
+# it. None links liblaser or libusb, and two only link libudfread: of the
 # rest, the headers alone are used.
 #
 #   test_transport   - bot.c, scsi.c and medium.c against a scripted
@@ -25,6 +25,11 @@
 #                      there, which wrote them and says what each holds.
 #                      libudfread reports on stderr the volumes it does not
 #                      find on the images that have none: that is expected
+#   test_fs          - fs.c, through the vendored libudfread, listing the
+#                      folders and locating the files of the same images and
+#                      of those made for it; libudfread reports on stderr the
+#                      reads the test fails and the files it cannot map, as
+#                      expected
 
 laser_test_inc = [laser_public_inc, include_directories('../src'),
                   libusb_inc, libudfread_inc]
@@ -52,5 +57,16 @@ test_identify = executable('test_identify', 'test_identify.c',
     override_options: ['warning_level=2'],
     install: false)
 test('test_identify', test_identify,
+    args: [meson.current_source_dir() / 'images'],
+    timeout: 120)
+
+test_fs = executable('test_fs', 'test_fs.c',
+    include_directories: laser_test_inc,
+    c_args: laser_test_args,
+    link_with: libudfread_internal,
+    dependencies: threads_dep,
+    override_options: ['warning_level=2'],
+    install: false)
+test('test_fs', test_fs,
     args: [meson.current_source_dir() / 'images'],
     timeout: 120)

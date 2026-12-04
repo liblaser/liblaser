@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Writes the disc images of liblaser's identification test, test_identify.
+"""Writes the disc images of liblaser's identification test, test_identify,
+and of its filesystem test, test_fs.
 
     make_images.py <output directory>
 
@@ -10,6 +11,8 @@ no volume recognition sequence beyond its three descriptors, no integrity
 descriptors, no space tables, no timestamps - laid out as the standards say
 (ECMA-167 and UDF for the DVDs and the Blu-ray, ECMA-119 for the Video CDs),
 by hand and with nothing but the standard library.
+
+test_identify's:
 
     dvd-video.img      UDF 1.02; /VIDEO_TS/VIDEO_TS.IFO, and an empty
                        /AUDIO_TS as many pressed DVD-Videos carry
@@ -22,6 +25,22 @@ by hand and with nothing but the standard library.
     vcd.iso            ISO 9660; /VCD/INFO.VCD
     svcd-track2.iso    ISO 9660 in a track starting at sector 75;
                        /SVCD/INFO.SVD
+
+test_fs's, which reads the first ones too:
+
+    udf-files.img      UDF 2.01, as packet writing records it on a DVD+RW,
+                       a DVD-RAM or a BD-RE - random access, one plain
+                       partition: folders with accented names, a file in one
+                       extent, a file in two extents a packet apart, a file
+                       recorded in its own entry, an empty file
+    joliet.iso         ISO 9660 with a Joliet tree, as a burning program
+                       writes a data CD: names in UCS-2 with ";1", a name
+                       outside the Basic Multilingual Plane and one with a
+                       lone surrogate, a hidden file, an associated file, a
+                       file in two extents (multi-extent)
+    iso9660.iso        ISO 9660 alone: "README.;1", a name with a byte
+                       outside ASCII, a file with an extended attribute
+                       record, a file in two extents
 """
 
 import os
@@ -75,6 +94,15 @@ def long_ad(length, block, partition):
 
 def short_ad(length, block):
     return struct.pack("<II", length, block)
+
+
+def latin1_or_utf16(name):
+    """A file identifier's d-characters (UDF 2.1.1): compression ID 8 and
+    one byte a character when the name fits, else 16 and UTF-16BE."""
+    try:
+        return b"\x08" + name.encode("latin-1")
+    except UnicodeEncodeError:
+        return b"\x10" + name.encode("utf-16-be")
 
 
 class Udf:
@@ -178,12 +206,25 @@ class Udf:
             self.children.append(child)
             return child
 
-        def file(self, name, data, inline=False):
-            """A file: its data in the entry itself, or in the partition."""
+        def file(self, name, data, inline=False, split=None, gap=0):
+            """A file: its data in the entry itself, or in the partition -
+            with @split, its first @split blocks there, then @gap blocks
+            further on the rest, two extents."""
             udf = self.udf
             block = udf.alloc_icb()
             if inline:
                 entry = udf.file_entry(block, 5, len(data), 3, data)
+            elif split is not None:
+                assert not udf.metadata
+                first = udf.alloc_data(split)
+                udf.put_data(first, data[:split * SECTOR])
+                udf.alloc_data(gap)
+                rest = data[split * SECTOR:]
+                second = udf.alloc_data((len(rest) + SECTOR - 1) // SECTOR)
+                udf.put_data(second, rest)
+                entry = udf.file_entry(block, 5, len(data), 0,
+                                       short_ad(split * SECTOR, first) +
+                                       short_ad(len(rest), second))
             else:
                 count = max(1, (len(data) + SECTOR - 1) // SECTOR)
                 at = udf.alloc_data(count)
@@ -201,7 +242,7 @@ class Udf:
 
         def identifier(self, at, name, is_directory, block, is_parent=False):
             """A file identifier descriptor (4/14.4)."""
-            encoded = b"" if is_parent else b"\x08" + name.encode("latin-1")
+            encoded = b"" if is_parent else latin1_or_utf16(name)
             body = bytearray(38 - 16) + encoded
             struct.pack_into("<H", body, 16 - 16, 1)    # version
             body[18 - 16] = (0x02 if is_directory else 0) | \
@@ -435,6 +476,236 @@ def video_cd(volume_id, directory, info_name, signature, track_start=0):
     return bytes(out)
 
 
+class Iso:
+    """An ISO 9660 volume of folders and files, with a Joliet tree beside
+    the primary one when @joliet - each its own directories, the files'
+    extents shared - as data CDs are mastered.
+
+    A name is given twice: as the primary tree records it, bytes, and as
+    the Joliet tree does, a str - or bytes, UCS-2 as they are, to record
+    one no str can be.
+    """
+
+    def __init__(self, volume_id, joliet=False):
+        self.volume_id = volume_id
+        self.joliet = joliet
+        self.sectors = {}
+        # The descriptors, from 16: primary, Joliet's, the terminator; then
+        # the path tables, a sector each.
+        self.next = 16 + (3 if joliet else 2) + (4 if joliet else 2)
+        self.root = self.Directory(self, b"\x00", "")
+
+    def alloc(self, count):
+        sector = self.next
+        self.next += count
+        return sector
+
+    def put(self, sector, data):
+        for i in range(0, max(len(data), 1), SECTOR):
+            self.sectors[sector + i // SECTOR] = bytes(data[i:i + SECTOR])
+
+    class Directory:
+        def __init__(self, iso, name, joliet_name):
+            self.iso = iso
+            self.name = name
+            self.joliet_name = joliet_name
+            self.entries = []
+            self.extent = {}            # tree -> sector
+
+        def directory(self, name, joliet_name):
+            child = Iso.Directory(self.iso, name, joliet_name)
+            self.entries.append(child)
+            return child
+
+        def file(self, name, joliet_name, data, flags=0, xar=False,
+                 split=None, gap=0):
+            """A file: one extent, after an extended attribute record with
+            @xar; two with @split, its first @split blocks then, @gap
+            blocks further on, the rest - one record each, the first
+            flagged as not the last."""
+            iso = self.iso
+            pieces = []
+            if split is None:
+                at = iso.alloc((1 if xar else 0) +
+                               max(1, (len(data) + SECTOR - 1) // SECTOR))
+                iso.put(at + (1 if xar else 0), data)
+                pieces.append((at, len(data)))
+            else:
+                first = data[:split * SECTOR]
+                rest = data[split * SECTOR:]
+                at = iso.alloc(split)
+                iso.put(at, first)
+                iso.alloc(gap)
+                second = iso.alloc((len(rest) + SECTOR - 1) // SECTOR)
+                iso.put(second, rest)
+                pieces += [(at, len(first)), (second, len(rest))]
+            self.entries.append((name, joliet_name, pieces, flags, xar))
+
+        def records(self, tree, parent):
+            """This directory's records in @tree, "primary" or "joliet"."""
+            out = [iso_record(b"\x00", self.extent[tree], SECTOR, 0x02),
+                   iso_record(b"\x01", parent.extent[tree], SECTOR, 0x02)]
+            for entry in self.entries:
+                if isinstance(entry, Iso.Directory):
+                    out.append(iso_record(entry.encoded(tree),
+                                          entry.extent[tree], SECTOR, 0x02))
+                    continue
+                name, joliet_name, pieces, flags, xar = entry
+                encoded = name if tree == "primary" else \
+                    joliet_encode(joliet_name) + ";1".encode("utf-16-be")
+                for i, (sector, length) in enumerate(pieces):
+                    more = 0x80 if i + 1 < len(pieces) else 0
+                    out.append(iso_record(encoded, sector, length,
+                                          flags | more, 1 if xar else 0))
+            data = b"".join(out)
+            assert len(data) <= SECTOR
+            return data
+
+        def encoded(self, tree):
+            return self.name if tree == "primary" else \
+                joliet_encode(self.joliet_name)
+
+        def walk(self):
+            yield self
+            for entry in self.entries:
+                if isinstance(entry, Iso.Directory):
+                    yield from entry.walk()
+
+    def image(self):
+        trees = ["primary"] + (["joliet"] if self.joliet else [])
+        directories = list(self.root.walk())
+        parents = {id(self.root): self.root}
+        for d in directories:
+            for entry in d.entries:
+                if isinstance(entry, Iso.Directory):
+                    parents[id(entry)] = d
+        for tree in trees:
+            for d in directories:
+                d.extent[tree] = self.alloc(1)
+        for tree in trees:
+            for d in directories:
+                self.put(d.extent[tree], d.records(tree, parents[id(d)]))
+
+        # The path tables (ECMA-119 9.4), little- and big-endian, of each
+        # tree: the directories in the order walked, each with its
+        # parent's number. Not read here; a reader that does finds them.
+        def path_table(tree, order):
+            numbers = {id(d): i + 1 for i, d in enumerate(directories)}
+            table = b""
+            for d in directories:
+                name = d.encoded(tree) if d is not self.root else b"\x00"
+                table += struct.pack(order + "BBIH", len(name), 0,
+                                     d.extent[tree],
+                                     numbers[id(parents[id(d)])])
+                table += name + b"\0" * (len(name) % 2)
+            return table
+
+        total = self.next
+        sector = 16
+        tables = 16 + len(trees) + 1
+        for i, tree in enumerate(trees):
+            vd = bytearray(SECTOR)
+            vd[0:7] = (b"\x01" if tree == "primary" else b"\x02") + \
+                b"CD001\x01"
+            if tree == "primary":
+                vd[8:40] = b" " * 32
+                vd[40:72] = self.volume_id.ljust(32)
+            else:
+                vd[8:40] = " ".ljust(16).encode("utf-16-be")
+                vd[40:72] = self.volume_id.decode().ljust(16) \
+                    .encode("utf-16-be")
+                vd[88:91] = b"%/E"          # UCS-2 level 3
+            vd[80:88] = both("I", total)
+            vd[120:124] = both("H", 1)
+            vd[124:128] = both("H", 1)
+            vd[128:132] = both("H", SECTOR)
+            vd[132:140] = both("I", len(path_table(tree, "<")))
+            l_table, m_table = tables + 2 * i, tables + 2 * i + 1
+            self.put(l_table, path_table(tree, "<"))
+            self.put(m_table, path_table(tree, ">"))
+            vd[140:144] = struct.pack("<I", l_table)
+            vd[148:152] = struct.pack(">I", m_table)
+            vd[156:190] = iso_record(b"\x00", self.root.extent[tree],
+                                     SECTOR, 0x02)
+            vd[881] = 1
+            self.put(sector, vd)
+            sector += 1
+        self.put(sector, b"\xffCD001\x01")
+
+        out = bytearray(total * SECTOR)
+        for at, data in self.sectors.items():
+            out[at * SECTOR:at * SECTOR + len(data)] = data
+        return bytes(out)
+
+
+def iso_record(name, sector, length, flags, xar=0):
+    """A directory record (ECMA-119 9.1), with its flags and the length of
+    the extended attribute record its extent starts with."""
+    record = bytearray(33) + name
+    record[1] = xar
+    record[2:10] = both("I", sector)
+    record[10:18] = both("I", length)
+    record[25] = flags
+    record[28:32] = both("H", 1)
+    record[32] = len(name)
+    if len(record) % 2:
+        record.append(0)
+    record[0] = len(record)
+    return bytes(record)
+
+
+def joliet_encode(name):
+    return name if isinstance(name, bytes) else name.encode("utf-16-be")
+
+
+def filler(size, seed):
+    """@size bytes of data no two files share, for a reader to be checked
+    against."""
+    return bytes((seed + i * 7) & 0xFF for i in range(size))
+
+
+def udf_files():
+    udf = Udf("LASER_PACKET", 0x0201)
+    root = udf.root
+    summer = root.directory("Vidéos").directory("Été 2024")
+    summer.file("plage.mp4", filler(6 * SECTOR - 100, 1))
+    music = root.directory("Musique")
+    # A packet is 32 blocks: the file's two parts in two of them.
+    music.file("vagues.mp3", filler(5 * SECTOR - 10, 2), split=3, gap=29)
+    root.file("lisez-moi.txt", b"Laser test disc\n", inline=True)
+    root.file("vide.txt", b"")
+    return udf.image()
+
+
+def joliet():
+    iso = Iso(b"LASER_JOLIET", joliet=True)
+    root = iso.root
+    summer = root.directory(b"VIDEOS", "Vidéos").directory(b"ETE_2024",
+                                                           "Été 2024")
+    summer.file(b"PLAGE.MP4;1", "plage.mp4", filler(3 * SECTOR - 50, 3))
+    root.file(b"VAGUES.MP3;1", "\U0001F3B5 vagues.mp3", filler(1000, 4))
+    root.file(b"LISEZMOI.TXT;1", "lisez-moi.txt", b"Laser test disc\n")
+    # A lone high surrogate, then "x".
+    root.file(b"BROKEN.TXT;1", b"\xd8\x00\x00x", b"broken\n")
+    root.file(b"CACHE.TXT;1", "caché.txt", b"hidden\n", flags=0x01)
+    root.file(b"ASSOC.TXT;1", "associé.txt", b"associated\n", flags=0x04)
+    root.file(b"GRAND.MKV;1", "grand.mkv", filler(4 * SECTOR + 300, 5),
+              split=3, gap=2)
+    return iso.image()
+
+
+def iso9660():
+    iso = Iso(b"LASER_ISO")
+    root = iso.root
+    root.file(b"README.;1", None, b"Laser test disc\n")
+    root.file(b"CAF\xc9.TXT;1", None, b"cafe\n")
+    root.directory(b"DOSSIER", None).file(b"CLIP.MPG;1", None,
+                                         filler(2 * SECTOR, 6), xar=True)
+    root.file(b"GRAND.MPG;1", None, filler(3 * SECTOR + 1, 7), split=2,
+              gap=1)
+    return iso.image()
+
+
 # ------------------------------------------------------------------------------
 
 IMAGES = {
@@ -449,6 +720,9 @@ IMAGES = {
                                 b"VIDEO_CD"),
     "svcd-track2.iso": lambda: video_cd(b"LASER_SVCD", b"SVCD", b"INFO.SVD",
                                         b"SUPERVCD", track_start=75),
+    "udf-files.img": udf_files,
+    "joliet.iso": joliet,
+    "iso9660.iso": iso9660,
 }
 
 if __name__ == "__main__":
