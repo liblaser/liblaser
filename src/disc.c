@@ -1178,6 +1178,38 @@ done:
          laser_disc_kind_name(out->kind), out->volume_id, out->title);
 }
 
+/* READ TOC format 1, session information: a header - its length, the
+ * first and the last session's numbers - and one descriptor, laid out as a
+ * TOC's, for the first track of the last complete session. */
+uint32_t laser_last_session_lba(int token)
+{
+    uint8_t cdb[10] = { 0 };
+    cdb[0] = 0x43; /* READ TOC/PMA/ATIP */
+    cdb[2] = 0x01; /* format 1: session information */
+    cdb[8] = 12;   /* allocation length: the header and the descriptor */
+
+    uint8_t info[12] = { 0 };
+    int actual_len = 0;
+    laser_status_t st = laser_scsi_cdb(token, cdb, sizeof(cdb), info,
+                                       sizeof(info), 1, &actual_len);
+    if (st != LASER_OK || actual_len < (int)sizeof(info) ||
+        (((unsigned)info[0] << 8) | info[1]) + 2u < sizeof(info))
+        return 0;
+
+    /* One session: nothing later than what laser_first_data_lba() finds,
+     * which knows better - an audio CD's first track is no filesystem's. */
+    if (info[3] <= 1)
+        return 0;
+    /* A last session of audio holds no filesystem. */
+    if ((info[5] & 0x04) == 0)
+        return 0;
+
+    uint32_t lba = ((uint32_t)info[8] << 24) | ((uint32_t)info[9] << 16) |
+                   ((uint32_t)info[10] << 8) | (uint32_t)info[11];
+    LOGI("token=%d: %u sessions, the last from LBA %u", token, info[3], lba);
+    return lba;
+}
+
 uint32_t laser_first_data_lba(int token)
 {
     uint32_t lba = 0;

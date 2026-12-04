@@ -41,6 +41,10 @@ test_fs's, which reads the first ones too:
     iso9660.iso        ISO 9660 alone: "README.;1", a name with a byte
                        outside ASCII, a file with an extended attribute
                        record, a file in two extents
+    multisession.iso   ISO 9660 and Joliet in two sessions, the second from
+                       sector 100: its tree keeps a file of the first, adds
+                       one, and leaves one out, as a burning program appends
+                       to a disc
 """
 
 import os
@@ -484,15 +488,23 @@ class Iso:
     A name is given twice: as the primary tree records it, bytes, and as
     the Joliet tree does, a str - or bytes, UCS-2 as they are, to record
     one no str can be.
+
+    With @start, a later session of a multisession disc, from that sector:
+    its descriptors from its own sector 16, its extents counted from the
+    start of the disc, written after @previous - the disc's earlier
+    sessions - whose files its tree may keep (Directory.kept()).
     """
 
-    def __init__(self, volume_id, joliet=False):
+    def __init__(self, volume_id, joliet=False, start=0, previous=b""):
         self.volume_id = volume_id
         self.joliet = joliet
+        self.start = start
+        self.previous = previous
+        assert len(previous) <= start * SECTOR
         self.sectors = {}
         # The descriptors, from 16: primary, Joliet's, the terminator; then
         # the path tables, a sector each.
-        self.next = 16 + (3 if joliet else 2) + (4 if joliet else 2)
+        self.next = start + 16 + (3 if joliet else 2) + (4 if joliet else 2)
         self.root = self.Directory(self, b"\x00", "")
 
     def alloc(self, count):
@@ -540,6 +552,12 @@ class Iso:
                 iso.put(second, rest)
                 pieces += [(at, len(first)), (second, len(rest))]
             self.entries.append((name, joliet_name, pieces, flags, xar))
+
+        def kept(self, name, joliet_name, sector, length):
+            """A file of an earlier session, kept: its extent where that
+            session recorded it."""
+            self.entries.append((name, joliet_name, [(sector, length)], 0,
+                                 False))
 
         def records(self, tree, parent):
             """This directory's records in @tree, "primary" or "joliet"."""
@@ -601,8 +619,8 @@ class Iso:
             return table
 
         total = self.next
-        sector = 16
-        tables = 16 + len(trees) + 1
+        sector = self.start + 16
+        tables = sector + len(trees) + 1
         for i, tree in enumerate(trees):
             vd = bytearray(SECTOR)
             vd[0:7] = (b"\x01" if tree == "primary" else b"\x02") + \
@@ -633,6 +651,7 @@ class Iso:
         self.put(sector, b"\xffCD001\x01")
 
         out = bytearray(total * SECTOR)
+        out[:len(self.previous)] = self.previous
         for at, data in self.sectors.items():
             out[at * SECTOR:at * SECTOR + len(data)] = data
         return bytes(out)
@@ -706,6 +725,22 @@ def iso9660():
     return iso.image()
 
 
+def multisession():
+    """Two sessions. The first: a.txt, old.txt. The second, from sector
+    100: a.txt kept, new.txt added, old.txt left out - its tree is the
+    disc's, the first's what the disc was."""
+    first = Iso(b"LASER_MULTI", joliet=True)
+    first.root.file(b"A.TXT;1", "a.txt", b"first session\n")
+    first.root.file(b"OLD.TXT;1", "old.txt", b"left out later\n")
+    session1 = first.image()
+    # Where the first session put a.txt: the extent of its record.
+    a_sector = first.root.entries[0][2][0][0]
+    second = Iso(b"LASER_MULTI", joliet=True, start=100, previous=session1)
+    second.root.kept(b"A.TXT;1", "a.txt", a_sector, len(b"first session\n"))
+    second.root.file(b"NEW.TXT;1", "new.txt", b"second session\n")
+    return second.image()
+
+
 # ------------------------------------------------------------------------------
 
 IMAGES = {
@@ -723,6 +758,7 @@ IMAGES = {
     "udf-files.img": udf_files,
     "joliet.iso": joliet,
     "iso9660.iso": iso9660,
+    "multisession.iso": multisession,
 }
 
 if __name__ == "__main__":

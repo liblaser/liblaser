@@ -35,6 +35,12 @@ static int      toc_present;
 static uint8_t  toc_control;
 static uint32_t toc_track_lba;
 
+/* Its sessions, for READ TOC's session information: how many, and the
+ * control field and start of the last one's first track. */
+static uint8_t  sessions;
+static uint8_t  last_session_control;
+static uint32_t last_session_lba;
+
 static int commands;
 
 static int read_image(uint32_t lba, int count, uint8_t *buffer)
@@ -62,7 +68,7 @@ int laser_read_blocks_ahead(int token, uint32_t lba, int count,
 }
 
 /* READ TOC, the one command disc.c sends by itself: a first track and the
- * lead-out. */
+ * lead-out - or, as format 1, the sessions. */
 laser_status_t laser_scsi_cdb(int token, const uint8_t *cdb, int cdb_len,
                               uint8_t *data, int data_len, int data_in,
                               int *actual_len)
@@ -71,7 +77,27 @@ laser_status_t laser_scsi_cdb(int token, const uint8_t *cdb, int cdb_len,
     (void) cdb_len;
     (void) data_in;
 
-    if (cdb[0] != 0x43 || !toc_present || data_len < 20)
+    if (cdb[0] != 0x43 || !toc_present)
+        return LASER_ERR_IO;
+
+    if ((cdb[2] & 0x0F) == 1) {
+        if (data_len < 12)
+            return LASER_ERR_IO;
+        memset(data, 0, (size_t)data_len);
+        data[1] = 10;               /* the bytes that follow */
+        data[2] = 1;                /* first and last session */
+        data[3] = sessions;
+        data[5] = last_session_control;
+        data[6] = 1;
+        data[8]  = (uint8_t)(last_session_lba >> 24);
+        data[9]  = (uint8_t)(last_session_lba >> 16);
+        data[10] = (uint8_t)(last_session_lba >> 8);
+        data[11] = (uint8_t)last_session_lba;
+        *actual_len = 12;
+        return LASER_OK;
+    }
+
+    if (data_len < 20)
         return LASER_ERR_IO;
 
     memset(data, 0, (size_t)data_len);
@@ -138,6 +164,9 @@ static void load(const char *name, laser_family_t medium)
     toc_present = 0;
     toc_control = 0;
     toc_track_lba = 0;
+    sessions = 1;
+    last_session_control = 4;
+    last_session_lba = 0;
     commands = 0;
 
     if (name == NULL)
@@ -294,6 +323,30 @@ int main(int argc, char **argv)
     CHECK(disc.kind == LASER_DISC_DATA);
     CHECK(disc.volume_id[0] != '\0');
     CHECK(disc.state == LASER_DISC_STATE_PRESENT);
+
+    check_case("a disc of two sessions: where the second starts");
+    load(NULL, LASER_FAMILY_CD);
+    toc(4, 0);
+    sessions = 2;
+    last_session_lba = 11402;
+    CHECK(laser_last_session_lba(1) == 11402);
+
+    check_case("a disc of one session: nothing later");
+    load(NULL, LASER_FAMILY_CD);
+    toc(4, 0);
+    CHECK(laser_last_session_lba(1) == 0);
+
+    check_case("a last session of audio: no filesystem there");
+    load(NULL, LASER_FAMILY_CD);
+    toc(4, 0);
+    sessions = 2;
+    last_session_control = 0;
+    last_session_lba = 11402;
+    CHECK(laser_last_session_lba(1) == 0);
+
+    check_case("a drive that does not say: nothing later");
+    load(NULL, LASER_FAMILY_DVD);
+    CHECK(laser_last_session_lba(1) == 0);
 
     check_case("an empty drive: nothing read");
     load("dvd-video.img", LASER_FAMILY_DVD);

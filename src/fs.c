@@ -35,7 +35,8 @@
 
 #include "laser.h"
 #include "laser_fs.h"
-#include "laser_internal.h"   /* logging, laser_first_data_lba() */
+#include "laser_internal.h"   /* logging, laser_first_data_lba(),
+                                laser_last_session_lba() */
 
 #include <udfread.h>
 #include <blockinput.h>
@@ -846,10 +847,10 @@ static bool iso_vd_is_joliet(const uint8_t *vd)
            (vd[90] == '@' || vd[90] == 'C' || vd[90] == 'E');
 }
 
-static laser_status_t iso_mount(laser_fs_t *fs)
+/* The volume whose descriptors start at @p base + 16: LASER_ERR_REFUSED if
+ * there is none, a terminal status if the disc went. */
+static laser_status_t iso_mount_at(laser_fs_t *fs, uint32_t base)
 {
-    const uint32_t base = laser_first_data_lba(fs->token);
-
     uint8_t vd[FS_BLOCK_BYTES];
     bool have_primary = false, have_joliet = false;
     uint32_t p_lba = 0, p_len = 0, j_lba = 0, j_len = 0;
@@ -893,6 +894,28 @@ static laser_status_t iso_mount(laser_fs_t *fs)
         return LASER_ERR_REFUSED;
 
     return LASER_OK;
+}
+
+/* A multisession disc's volume as its last session records it - each
+ * session's tree is the whole disc's, extents counted from its start, and
+ * the earlier ones are what the disc was. Failing that, the first data
+ * track's: a disc of one session, a drive that does not say, a last session
+ * holding no ISO 9660. */
+static laser_status_t iso_mount(laser_fs_t *fs)
+{
+    const uint32_t last = laser_last_session_lba(fs->token);
+    if (last != 0) {
+        laser_status_t st = iso_mount_at(fs, last);
+        if (st != LASER_ERR_REFUSED)
+            return st;
+        LOGI("token=%d: no ISO 9660 volume in the last session, from LBA %u",
+             fs->token, last);
+    }
+
+    const uint32_t first = laser_first_data_lba(fs->token);
+    if (last != 0 && first == last)
+        return LASER_ERR_REFUSED;
+    return iso_mount_at(fs, first);
 }
 
 /* ============================================================================

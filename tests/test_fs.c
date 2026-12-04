@@ -1,7 +1,8 @@
 /* fs.c, whole, against discs that are image files: laser_read_blocks() and
- * laser_read_blocks_ahead() read the image, and laser_first_data_lba() -
- * disc.c's, which test_identify covers - says where a CD's first data track
- * starts. libudfread is the real one, linked in: what is tested is that a
+ * laser_read_blocks_ahead() read the image, and laser_first_data_lba() and
+ * laser_last_session_lba() - disc.c's, which test_identify covers - say
+ * where a CD's first data track and a multisession disc's last session
+ * start. libudfread is the real one, linked in: what is tested is that a
  * listing and a file's extents come out of a UDF volume, plain or with a
  * metadata partition, and out of the ISO 9660 and Joliet trees of a data
  * CD, as their writers record them.
@@ -24,8 +25,10 @@
 static uint8_t *image;
 static uint32_t image_blocks;
 
-/* Where a CD's first data track starts. */
+/* Where a CD's first data track starts, and a multisession disc's last
+ * session - 0 for none. */
 static uint32_t first_data_lba;
+static uint32_t last_session_lba;
 
 /* A block the drive fails to read, and how: any read reaching it gets
  * fail_status. UINT32_MAX for none. */
@@ -67,6 +70,12 @@ uint32_t laser_first_data_lba(int token)
     return first_data_lba;
 }
 
+uint32_t laser_last_session_lba(int token)
+{
+    (void) token;
+    return last_session_lba;
+}
+
 void laser_log(laser_log_level_t level, const char *fmt, ...)
 {
     (void) level;
@@ -88,13 +97,14 @@ struct udfread_block_input *block_input_new(void)
 static const char *image_dir;
 
 /* Puts the image @p name in the drive, NULL for none, its first data track
- * at 0, every block readable. */
+ * at 0, of one session, every block readable. */
 static void load(const char *name)
 {
     free(image);
     image = NULL;
     image_blocks = 0;
     first_data_lba = 0;
+    last_session_lba = 0;
     fail_lba = UINT32_MAX;
     fail_status = LASER_OK;
     commands = 0;
@@ -519,6 +529,76 @@ int main(int argc, char **argv)
     CHECK(f.count == 1 && f.extents[0].lba == 75 + 22);
     free(f.extents);
     laser_fs_close(fs);
+
+    /* ---- multisession ---- */
+
+    check_case("a disc of two sessions: the last one's tree, a file of the "
+               "first kept, one added, one left out");
+    load("multisession.iso");
+    last_session_lba = 100;
+    fs = mount(LASER_FS_JOLIET);
+    l = list(fs, "/");
+    CHECK(l.status == LASER_OK);
+    CHECK(l.count == 2);
+    CHECK(has(&l, "a.txt", 0, 14));
+    CHECK(has(&l, "new.txt", 0, 15));
+    CHECK(entry(&l, "old.txt") == NULL);
+    list_free(&l);
+
+    check_case("the kept file read where the first session wrote it, the "
+               "added one in the second");
+    f = locate(fs, "/a.txt");
+    CHECK(f.status == LASER_OK);
+    CHECK(f.count == 1 && f.extents[0].lba < 100);
+    if (f.status == LASER_OK) {
+        uint8_t *data = read_file(&f);
+        CHECK(data != NULL && memcmp(data, "first session\n", 14) == 0);
+        free(data);
+    }
+    free(f.extents);
+    f = locate(fs, "/new.txt");
+    CHECK(f.status == LASER_OK);
+    CHECK(f.count == 1 && f.extents[0].lba > 100);
+    if (f.status == LASER_OK) {
+        uint8_t *data = read_file(&f);
+        CHECK(data != NULL && memcmp(data, "second session\n", 15) == 0);
+        free(data);
+    }
+    free(f.extents);
+    laser_fs_close(fs);
+
+    check_case("the same disc, the drive not saying where its last session "
+               "starts: the first session's tree");
+    load("multisession.iso");
+    fs = mount(LASER_FS_JOLIET);
+    l = list(fs, "/");
+    CHECK(l.status == LASER_OK);
+    CHECK(l.count == 2);
+    CHECK(has(&l, "a.txt", 0, 14));
+    CHECK(has(&l, "old.txt", 0, 15));
+    list_free(&l);
+    laser_fs_close(fs);
+
+    check_case("a last session with no ISO 9660 volume: the first data "
+               "track's");
+    load("multisession.iso");
+    last_session_lba = 50;
+    fs = mount(LASER_FS_JOLIET);
+    l = list(fs, "/");
+    CHECK(l.status == LASER_OK);
+    CHECK(entry(&l, "old.txt") != NULL);
+    list_free(&l);
+    laser_fs_close(fs);
+
+    check_case("a disc gone while its last session is read: said so, the "
+               "first not tried");
+    load("multisession.iso");
+    last_session_lba = 100;
+    fail_lba = 100 + 16;
+    fail_status = LASER_ERR_MEDIA_GONE;
+    fs = (laser_fs_t *)1;
+    CHECK(laser_fs_open(1, &fs) == LASER_ERR_MEDIA_GONE);
+    CHECK(fs == NULL);
 
     /* ---- no filesystem ---- */
 

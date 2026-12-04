@@ -657,6 +657,17 @@ laser_family_t laser_medium_family(int token);
  */
 uint32_t laser_first_data_lba(int token);
 
+/**
+ * Where the last session of a multisession disc starts - a CD, a DVD or a
+ * BD burnt in several goes - from READ TOC's session information: the
+ * start of that session's first track, when it is a data track. 0 for a
+ * disc of one session, a last session of audio, or a drive that would not
+ * say. One READ TOC. In disc.c, for fs.c: a multisession disc's last
+ * session holds its ISO 9660 volume as it now is, the earlier ones what it
+ * was.
+ */
+uint32_t laser_last_session_lba(int token);
+
 /** Answers of laser_probe_lun(). */
 enum {
     /** INQUIRY says direct-access block device. Not an optical drive. */
