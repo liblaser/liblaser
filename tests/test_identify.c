@@ -215,12 +215,12 @@ int main(int argc, char **argv)
     CHECK(strcmp(disc.volume_id, "LASER_BOTH") == 0);
 
     check_case("a DVD whose VIDEO_TS.IFO is not a video manager: not a "
-               "DVD-Video");
+               "DVD-Video, a data disc, labelled from its volume");
     load("udf-data.img", LASER_FAMILY_DVD);
     disc = identify(NULL);
-    CHECK(disc.kind == LASER_DISC_UNKNOWN);
+    CHECK(disc.kind == LASER_DISC_DATA);
     CHECK(disc.state == LASER_DISC_STATE_PRESENT);
-    CHECK(disc.volume_id[0] == '\0');
+    CHECK(disc.volume_id[0] != '\0');
 
     check_case("a Blu-ray: directories in a metadata partition, the title "
                "in English when no language is asked for");
@@ -287,11 +287,12 @@ int main(int argc, char **argv)
     CHECK(disc.kind == LASER_DISC_CD_AUDIO);
     CHECK(commands == 0);
 
-    check_case("a data CD that is no Video CD");
+    check_case("a data CD that is no Video CD: a data disc");
     load("udf-data.img", LASER_FAMILY_CD);
     toc(4, 0);
     disc = identify(NULL);
-    CHECK(disc.kind == LASER_DISC_UNKNOWN);
+    CHECK(disc.kind == LASER_DISC_DATA);
+    CHECK(disc.volume_id[0] != '\0');
     CHECK(disc.state == LASER_DISC_STATE_PRESENT);
 
     check_case("an empty drive: nothing read");
