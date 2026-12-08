@@ -17,6 +17,10 @@
 #   contrib/libudfread/ - vendored libudfread, used by src/disc.c and
 #                         src/fs.c. udfread.c only includes config.h behind
 #                         HAVE_CONFIG_H, which is never defined here.
+#   contrib/libudfread-patches/
+#                       - liblaser's changes to libudfread, applied to a copy
+#                         of udfread.c in the build directory: the vendored
+#                         tree stays upstream's.
 #   tools/confine.py    - the symbol confinement step, see src/meson.build.
 #   tests/              - the tests, against simulated devices: built with
 #                         -Dtests=true, see tests/meson.build.
@@ -71,11 +75,25 @@ libusb_internal = static_library('laser-libusb',
 # supply their own SCSI-backed block input) and not udfread-version.c (only
 # referenced when HAVE_UDFREAD_VERSION_H is defined, by libudfread's own
 # build).
-libudfread_internal = static_library('laser-udfread',
-    files(
+#
+# udfread.c is compiled patched: 0001 reads the sparable partitions Windows
+# writes on rewritable discs, and partitions numbered other than 0. patch
+# writes the patched copy into the build directory (-o), the vendored file
+# left as it is; given the file to patch, it ignores the paths in the patch.
+# The copy's #include "..." still find libudfread's headers, through
+# libudfread_inc. Remade when either input changes.
+patch_prog = find_program('patch')
+libudfread_patched = custom_target('laser-udfread-patched',
+    input: files(
         'contrib/libudfread/src/udfread.c',
-        'contrib/libudfread/src/ecma167.c',
+        'contrib/libudfread-patches/0001-Read-sparable-partitions-and-partitions-numbered-oth.patch',
     ),
+    output: 'udfread.c',
+    command: [patch_prog, '--quiet', '--force', '-o', '@OUTPUT@', '@INPUT0@', '@INPUT1@'])
+
+libudfread_internal = static_library('laser-udfread',
+    libudfread_patched,
+    files('contrib/libudfread/src/ecma167.c'),
     include_directories: libudfread_inc,
     gnu_symbol_visibility: 'hidden',
     override_options: ['warning_level=0'],

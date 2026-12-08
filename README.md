@@ -9,9 +9,10 @@
 
 Let VLC for Android — and [Laser Media Player](https://github.com/liblaser/LaserMediaPlayer),
 a standalone player built on libVLC — play optical discs — CD-Audio, Video CD,
-DVD-Video, DVD-Audio and Blu-ray — from a USB drive attached to the phone or Smart TV
-Box, on unrooted stock Android, and on **any hardware that conforms to the
-applicable standards** rather than on a list of blessed models.
+DVD-Video, DVD-Audio and Blu-ray, and the files of a burned data disc — from a USB
+drive attached to the phone or Smart TV Box, on unrooted stock Android, and on
+**any hardware that conforms to the applicable standards** rather than on a list
+of blessed models.
 
 Android grants userspace access to a USB device as a file descriptor obtained
 through `UsbManager`. There is no block device, no mount point, and no
@@ -38,8 +39,9 @@ opened it.
 **One shared contrib, not per-module code.** `liblaser` owns the
 device registry (`registry.c`), the USB interface and endpoint discovery
 (`usb.c`), the Mass Storage Bulk-Only transport (`bot.c`), the SCSI command
-layer (`scsi.c`, with `ready.c`, `read.c` and `medium.c` beside it) and the
-identification of the disc in the drive (`disc.c`) — one file per concern.
+layer (`scsi.c`, with `ready.c`, `read.c` and `medium.c` beside it), the
+identification of the disc in the drive (`disc.c`) and a data disc's folders
+and files (`fs.c`) — one file per concern.
 The VLC access module, libdvdcss, libdvdread/libdvdnav and the CD-Audio module
 all reach the drive through it. Retry policy, [LUN](#6-acronyms) selection, sense-code
 interpretation, error semantics and the record of the blocks a disc will not
@@ -93,8 +95,9 @@ routed around from outside — hence the small, local patches to `cdda.c`,
   │                │   │                  │  │    / "svcd"     │
   └────────────────┘   └──────────────────┘  └─────────────────┘
   lists the disc,      blocks: from the      raw CD sectors,
-  reads its sectors    access module         direct via cdrom.c
-                       CSS keys: below
+  reads its sectors,   access module         direct via cdrom.c
+  a data disc's        CSS keys: below
+  folders and files
           │                     │                     │
           └─────────────────────┴─────────────────────┘
                                 v
@@ -114,6 +117,8 @@ which of the three paths above is taken:
 | `laser-dir://<fd>`                                                                       | Classification. A shortcut of its own, because a playback MRL reaches the access as `laser://<fd>` and the access cannot tell a listing from a byte stream by the location alone.                                                                                                                        |
 | `laser/dvd://<fd>`, `laser/dvdsimple://<fd>`, `laser/dvda://<fd>`, `laser/bluray://<fd>` | Video and DVD-Audio playback. libVLC reads this as access `laser` plus a demuxer name. A DVD-Video is offered under two of them — with menus and without — and a universal disc under `dvda` and `dvd`, one per zone, told apart by their icon alone.                                                    |
 | `cdda://laser/<fd>`, `vcd://laser/<fd>`, `svcd://laser/<fd>`                             | CD-Audio, Video CD and Super Video CD, read as raw CD sectors: the drive is the URI's *authority*, and `cdda` or `vcd` reaches the contrib through `cdrom.c`. CD-Audio expands into one MRL per track, `…/Track%20NN`. A Video CD is video yet takes this path: the sector decides.                      |
+| `laser-dir://<fd>/<path>`                                                                | A data disc's folder — `laser-dir://<fd>/`, its root, is the row classification lists for the disc. Listed through `fs.c`: its folders as `laser-dir://` items, its files as `laser://` items, each with its size in bytes, as the `size` stat and as the extra metadata `laser-size`, which libvlcjni can read. The path's components are URI-encoded one by one. |
+| `laser://<fd>/<path>`                                                                    | A data disc's file, a byte stream read where `fs.c` says its blocks lie, by whichever demuxer takes it — a disc image among them. A subtitle or audio file beside a video is added to it under this MRL, as a slave.                                                                                    |
 
 
 ### Inside the contrib
@@ -123,9 +128,9 @@ which of the three paths above is taken:
                               │  entering at disc.c, the SCSI
                               v  layer or registry.c - see below
  ┌────────────────┐   ┌────────────────┐
- │   registry.c   │   │     disc.c     │  what is in the drive:
- │                │   └────────────────┘  profile, TOC, ISO9660, UDF
- │  tokens and    │           │
+ │   registry.c   │   │ disc.c · fs.c  │  what is in the drive:
+ │                │   └────────────────┘  profile, TOC, ISO9660, UDF;
+ │  tokens and    │           │           a data disc's folders, files
  │  claims, CSS   │           v
  │  session,      │   ┌────────────────┐
  │  log sink      ├───┤ read.c         │  chunked reads, bad blocks
@@ -149,10 +154,11 @@ which of the three paths above is taken:
                        libusb (contrib/)
 ```
 
-**Read downwards and the vocabulary changes once per box.** `disc.c` speaks
-filesystems and knows no [CDB](#6-acronyms); the SCSI layer speaks CDBs and sense keys and knows no
-[CBW](#6-acronyms); `bot.c` speaks CBW, data, [CSW](#6-acronyms) and knows no sense code and no retry;
-`usb.c` speaks descriptors and endpoints and never builds a command at all.
+**Read downwards and the vocabulary changes once per box.** `disc.c` and
+`fs.c` speak filesystems and know no [CDB](#6-acronyms); the SCSI layer speaks CDBs
+and sense keys and knows no [CBW](#6-acronyms); `bot.c` speaks CBW, data, [CSW](#6-acronyms) 
+and knows no sense code and no retry; `usb.c` speaks descriptors and endpoints
+and never builds a command at all.
 
 **The SCSI layer is four files around one primitive.** `scsi.c` holds what
 every command needs — sense classification, the retry policy of
@@ -191,6 +197,21 @@ libdvdcss has — `registry.c` for a session bracket, `scsi.c` for the Volume ID
 and the rest of the handshake — and that is the work §4 describes, not
 something the drawing above is missing.
 
+**The filesystems are read by vendored code, and the UDF reader is
+patched.** `disc.c` and `fs.c` read ISO 9660 themselves and UDF through
+libudfread, vendored as released in `contrib/libudfread/` and given their own
+SCSI-backed block input. libudfread was written for authored discs: a
+DVD-Video's UDF 1.02, a BD-ROM's 2.50 and its metadata partition. A burned
+disc may use what those never do: Windows writes UDF 2.01 on a rewritable
+disc (DVD±RW, CD-RW, BD-RE) with a *sparable* partition — its defects remapped
+through a sparing table — numbered 8192 rather than 0, and libudfread refused
+both. `contrib/libudfread-patches/0001-…` makes it read them: the first
+partition whatever its number, the sparable map as the data partition, a
+block whose packet was moved read where the sparing table says, and deleted
+files left out of a directory. Meson applies it to a copy of `udfread.c` in
+the build directory, so the vendored tree stays upstream's, and the patch is
+the form in which it can go upstream.
+
 **`registry.c` is not a layer in that stack** — it sits beside it, and every
 box reads the entry it owns. It is also the only thing that runs the stack out
 of order: registration is not a separate public call but the first
@@ -221,6 +242,21 @@ only thing crossing from `bot.c` into `usb.c` is the reset.
   carry. Making those discs play means giving libaacs the treatment libdvdcss
   got: a device handle routed through the contrib, plus the equivalent of the
   CSS session exclusion.
+
+- **UDF with a virtual allocation table.** Incremental writing on a
+  write-once disc — a CD-R, DVD±R or BD-R written in Windows' "like a USB
+  flash drive" mode, or by packet writing — leaves a UDF whose partition is
+  *virtual*, mapped through a [VAT](#6-acronyms) at the end of the last track. libudfread
+  does not read it: such a disc is "unrecognised". Supporting it is a
+  libudfread patch of about the sparable one's size — find the VAT, then map
+  the virtual blocks through it — for which UDFclient's code is a reference
+  (§5). Discs burned in "mastered" mode, Windows' "with a CD/DVD player"
+  included, do not need it.
+- **A file whose packet was moved.** `fs.c` takes a file's run of blocks to
+  be contiguous when its two ends are. On a sparable partition whose sparing
+  table holds entries — a worn rewritable disc — a packet in the middle may
+  lie elsewhere, and the run would read the old place. A disc whose table is
+  empty, the usual case, is read right.
 
 ### Dormant
 
@@ -314,8 +350,16 @@ only thing crossing from `bot.c` into `usb.c` is the reset.
   UDF/ISO 9660 bridge form, which is why an ECMA-119 (ISO 9660) structure is
   present on the same volume; a BD-ROM requires 2.50. Both are what libudfread
   implements, and libbluray reads a BD volume through it, on top of the access
-  module's sector reads.
+  module's sector reads. A burned disc may use 1.50's additions too: the
+  sparing table of a rewritable disc (2.2.9, 2.2.11, 2.2.12 in UDF 2.60),
+  which the libudfread patch implements, and the VAT of a write-once disc
+  written incrementally (2.2.10), which it does not.
   <https://www.osta.org/specs/>
+- **UDFclient** — a userland implementation of all of UDF, VAT and sparing
+  tables included, by the author of NetBSD's UDF. A program rather than a
+  library, under the Clarified Artistic Licence: the reference to check a VAT
+  reader against, not code to vendor.
+  <https://www.13thmonkey.org/udfclient/>
 - **ECMA-130** — the CD equivalent of ECMA-267, for the CD-Audio work, and the
   normative description of the CD sector modes a Video CD's payload uses. Free;
   the Red Book (IEC 60908) is not.
@@ -359,6 +403,7 @@ only thing crossing from `bot.c` into `usb.c` is the reset.
 | SCSI         | Small Computer System Interface. The command language, still spoken by every optical drive whatever it is plugged into. |
 | T10 / INCITS | The technical committee that publishes the SCSI standards, and the body it belongs to. |
 | TOC          | Table of Contents. A CD's track list, read with one command. Drives make one up for a DVD or a BD, so it says what a CD holds, not whether the medium is one. |
-| UDF          | Universal Disk Format. The filesystem on every DVD and Blu-ray, and the one libdvdread actually reads. |
+| UDF          | Universal Disk Format. The filesystem on every DVD and Blu-ray, and the one libdvdread actually reads; libudfread here, for classification and a data disc's files. |
+| VAT          | Virtual Allocation Table. How UDF lets a write-once disc be written file by file: a table, rewritten at the end of the last track, mapping the volume's virtual blocks to where they were written. |
 | VCD / SVCD   | Video CD and Super Video CD. MPEG-1 and MPEG-2 video on a CD, read through ISO9660. |
 | VUK          | Volume Unique Key. The per-disc key AACS derives before anything can be decrypted. |

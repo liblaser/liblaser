@@ -1,5 +1,6 @@
 2026-XX-XX: version 0.4.0
     - Add a filesystem API for data discs
+    - Patch libudfread to make it compatible with sparable partition maps
 
 2026-12-01: version 0.3.3
     - Add laser_scsi_cdb_once(), when a query may take too long and is not worth waiting for
