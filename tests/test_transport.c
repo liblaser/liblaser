@@ -238,6 +238,15 @@ void laser_forget_disc(laser_entry_t *e, int token)
     (void) token;
 }
 
+/* ready.c's: the unlock is counted, not sent. */
+static int unlocks;
+
+void laser_allow_medium_removal(laser_entry_t *e)
+{
+    (void) e;
+    unlocks++;
+}
+
 void laser_log(laser_log_level_t level, const char *fmt, ...)
 {
     (void) level;
@@ -441,6 +450,13 @@ static void half_a_block_then_silence(const uint8_t *cdb, int nth)
         queue_data(1024);
     else
         retries_then_deferred_sense(cdb, nth);
+}
+
+/* A drive saying nothing at all, to any command. */
+static void silent(const uint8_t *cdb, int nth)
+{
+    (void) cdb;
+    (void) nth;
 }
 
 /* A drive holding a DVD, taking SET STREAMING or refusing it. */
@@ -664,6 +680,54 @@ static void speed(void)
     CHECK((last_cdb[2] << 8 | last_cdb[3]) == 2770);
 }
 
+/* laser_unit_ready() on a drive whose readiness wait it answered nothing
+ * to: the state that wait left, set again before each case. */
+static void begin_silent(const char *name, void (*s)(const uint8_t *, int))
+{
+    begin(name, s);
+    entry.wait_state = LASER_WAIT_NOT_READY;
+    entry.wait_silent = 1;
+    entry.tray_locked = 0;
+    entry.last_failure_ms = 0;
+    unlocks = 0;
+}
+
+static void unit_ready(void)
+{
+    begin_silent("a silent drive answering ready: ready, its tray unlocked",
+                 device_answers);
+    CHECK(laser_unit_ready(1) == 1);
+    CHECK(sent[OP_TEST_UNIT_READY] == 1);
+    CHECK(unlocks == 1);
+    CHECK(entry.wait_state == LASER_WAIT_READY && !entry.wait_silent);
+
+    begin_silent("the same with its tray locked meanwhile: not unlocked",
+                 device_answers);
+    entry.tray_locked = 1;
+    CHECK(laser_unit_ready(1) == 1);
+    CHECK(unlocks == 0);
+    entry.tray_locked = 0;
+
+    begin_silent("a silent drive answering becoming ready: not ready, still "
+                 "silent", becoming_ready);
+    CHECK(laser_unit_ready(1) == 0);
+    CHECK(unlocks == 0);
+    CHECK(entry.wait_state != LASER_WAIT_READY && entry.wait_silent);
+
+    begin_silent("a drive still silent: not ready, nothing unlocked", silent);
+    CHECK(laser_unit_ready(1) != 1);
+    CHECK(sent[OP_TEST_UNIT_READY] == 1);
+    CHECK(unlocks == 0);
+    CHECK(entry.wait_silent);
+
+    begin("a drive that never was silent: ready, no unlock", device_answers);
+    entry.wait_silent = 0;
+    entry.last_failure_ms = 0;
+    unlocks = 0;
+    CHECK(laser_unit_ready(1) == 1);
+    CHECK(unlocks == 0);
+}
+
 int main(void)
 {
     pthread_mutex_init(&entry.io_lock, NULL);
@@ -677,6 +741,7 @@ int main(void)
     unanswered_reads();
     once();
     speed();
+    unit_ready();
 
     return check_result();
 }
