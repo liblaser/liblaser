@@ -302,8 +302,14 @@ static void log_media_status_locked(laser_entry_t *entry)
  * that arrives cold rather than starting the spin-up. So: one START STOP
  * UNIT, then TEST UNIT READY in a loop until the unit answers ready.
  *
- * The loop ends early on a tray open (3Ah/02h), which no command closes, and
- * on a device that has left the bus. Other 3Ah answers keep it polling under
+ * The loop ends early on a tray open (3Ah/02h), which no command closes, on
+ * a device that has left the bus, and on a first poll left unanswered: a
+ * drive spinning up behind a bridge that answers nothing meanwhile - a
+ * 152d:0583's, for thirty to forty-five seconds. Every poll it leaves
+ * unanswered costs a timeout and a Reset Recovery, and the more it got, the
+ * later it answered: whoever follows the drive asks laser_unit_ready() when
+ * to identify it instead. A drive that has answered once - "not ready",
+ * "becoming ready" - is waited for as before, silences included. Other 3Ah answers keep it polling under
  * LASER_NO_MEDIUM_MAX_WALL_MS; everything else under LASER_SPINUP_MAX_WALL_MS,
  * raised to LASER_BECOMING_READY_MAX_WALL_MS once the drive has said it is
  * becoming ready.
@@ -342,6 +348,9 @@ int laser_wait_until_ready(laser_entry_t *entry)
     /* Set only by a wait that runs out on a poll left unanswered. */
     entry->wait_silent = 0;
     int last_unanswered = 0;
+    /* Whether any poll of this wait got an answer: see the silent drive
+     * above. */
+    int answered = 0;
 
     /* Whether the drive said it was spinning up, for the device-gone report
      * below and the no-medium ceiling, and when it last said so. */
@@ -372,6 +381,18 @@ int laser_wait_until_ready(laser_entry_t *entry)
         int rc = laser_test_unit_ready_locked(entry, &sense_key, &asc, &ascq);
         const int64_t now = laser_monotonic_ms_now();
         last_unanswered = unanswered(rc, sense_key);
+
+        if (last_unanswered && !answered) {
+            LOGW("token=%d: drive answers nothing after START STOP UNIT "
+                 "(%lldms) - most likely spinning up, not waited for",
+                 entry->token, (long long)(now - started));
+            entry->wait_state = LASER_WAIT_NOT_READY;
+            entry->wait_silent = 1;
+            pthread_mutex_unlock(&entry->io_lock);
+            return 0;
+        }
+        if (!last_unanswered)
+            answered = 1;
 
         if (rc == 0) {
             LOGI("token=%d: unit ready (attempt %d, %lldms)",
@@ -530,11 +551,12 @@ int laser_wait_until_ready(laser_entry_t *entry)
  * ready, it keeps it - a new medium resets it too (laser_media_poll()).
  *
  * Nor a drive that answered nothing, then and now: one spinning up behind a
- * bridge that answers nothing meanwhile - a 152d:0583's took 45 seconds,
- * past the registration's ceiling. Waiting for it again cost the
- * classification twenty seconds more, START STOP UNITs included, and it was
- * still silent at the end; whoever follows the drive learns when it answers
- * ready from laser_unit_ready(), and identifies it then. */
+ * bridge that answers nothing meanwhile, which the registration's wait gave
+ * up on at once. Waiting for it here cost the classification twenty seconds,
+ * START STOP UNITs included, and it was still silent at the end; whoever
+ * follows the drive learns when it answers ready from laser_unit_ready(),
+ * and identifies it then. Ready now, its tray is unlocked, as registration
+ * did not. */
 static void settle_entry(laser_entry_t *entry, int token)
 {
     if (entry->device_gone || laser_is_cancelled(entry))
@@ -548,6 +570,11 @@ static void settle_entry(laser_entry_t *entry, int token)
     /* Logged only: such a drive is not waited for again. */
     const int silent = was_not_ready && entry->wait_silent &&
                        unanswered(rc, sense_key);
+    /* Ready at last: the tray unlock registration left out. */
+    const int unlock = rc == 0 && was_not_ready && entry->wait_silent &&
+                       !entry->tray_locked;
+    if (rc == 0)
+        entry->wait_silent = 0;
 
     if (rc != 0 && rc != BOT_FAIL_NO_DEVICE) {
         const medium_sense_t medium = laser_medium_sense(sense_key, asc, ascq);
@@ -587,6 +614,8 @@ static void settle_entry(laser_entry_t *entry, int token)
 
     if (rc == 0 && was_not_ready)
         LOGI("token=%d: drive ready now, after its wait ran out", token);
+    if (unlock)
+        laser_allow_medium_removal(entry);
     if (rc == 0 || rc == BOT_FAIL_NO_DEVICE ||
         (was_not_ready && !loading)) {
         if (silent)

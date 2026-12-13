@@ -414,11 +414,13 @@ typedef struct {
      * under io_lock, read without it. */
     atomic_int      wait_state;
 
-    /* Set when the last readiness wait ran out on a drive answering nothing
+    /* Set when the last readiness wait ended on a drive answering nothing
      * at all - not even "not ready": one spinning up behind a bridge that
-     * does not answer meanwhile, a 152d:0583's taking some forty-five
+     * does not answer meanwhile, a 152d:0583's taking thirty to forty-five
      * seconds. laser_token_settle() does not wait for such a drive again,
-     * see settle_entry() in ready.c. Written and read under io_lock. */
+     * see settle_entry() in ready.c. Cleared once the drive answers ready,
+     * with the tray unlocked then (laser_allow_medium_removal()). Written
+     * and read under io_lock. */
     int             wait_silent;
 
     /* Set once the drive has failed to answer GET EVENT STATUS NOTIFICATION
@@ -555,7 +557,8 @@ int laser_get_max_lun(laser_entry_t *entry);
  * (laser_media_lock()) in a process killed before it lifted it: the next
  * process finds the kernel driver already detached, and the tray locked.
  * Called at every registration, after the readiness wait - but not on a drive
- * that answered nothing to it, unless the kernel driver was detached.
+ * that answered nothing to it: then once it answers ready, to
+ * laser_token_settle() or laser_unit_ready().
  * Best-effort; takes entry->io_lock.
  */
 void laser_allow_medium_removal(laser_entry_t *entry);

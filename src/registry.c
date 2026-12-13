@@ -559,11 +559,12 @@ static laser_entry_t *laser_register(int fd, laser_status_t *why)
      * above, or by a consumer of an earlier process, killed while it played
      * - the lock is the drive's, and outlives both. No consumer of this one
      * holds a lock yet: this is the first claim. Not on a drive that answered
-     * nothing to the whole wait, which would cost one more round of timeouts
-     * for nothing - unless its kernel driver locked it, as before.
+     * nothing to the wait, which would cost one more timeout and Reset
+     * Recovery for nothing: its tray is unlocked once it answers ready, to
+     * laser_token_settle() or laser_unit_ready() - whoever locked it.
      * wait_silent is read without io_lock: the entry is not published yet,
      * and nobody else uses it. */
-    if (!entry->wait_silent || entry->kernel_driver_detached)
+    if (!entry->wait_silent)
         laser_allow_medium_removal(entry);
 
     /* The disc found is not news to the first media poll. */

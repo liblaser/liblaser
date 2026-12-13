@@ -622,10 +622,16 @@ static int unit_ready_entry(laser_entry_t *entry, int token)
             laser_disc_changed_locked(entry);
     }
     /* Ready now: the "never became ready" of a wait that ran out no longer
-     * holds - the next laser_token_settle() need not wait. */
-    if (rc == 0)
+     * holds - the next laser_token_settle() need not wait. And the tray
+     * unlock registration left out of a silent drive is due. */
+    const int unlock = rc == 0 && entry->wait_silent && !entry->tray_locked;
+    if (rc == 0) {
         entry->wait_state = LASER_WAIT_READY;
+        entry->wait_silent = 0;
+    }
     pthread_mutex_unlock(&entry->io_lock);
+    if (unlock)
+        laser_allow_medium_removal(entry);
 
     if (rc == BOT_FAIL_NO_DEVICE) {
         entry->device_gone = 1;
