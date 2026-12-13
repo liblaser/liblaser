@@ -416,9 +416,9 @@ typedef struct {
 
     /* Set when the last readiness wait ran out on a drive answering nothing
      * at all - not even "not ready": one spinning up behind a bridge that
-     * does not answer meanwhile, a 152d:0583's taking over thirty seconds.
-     * laser_token_settle() waits for such a drive again, see settle_entry()
-     * in ready.c. Written and read under io_lock. */
+     * does not answer meanwhile, a 152d:0583's taking some forty-five
+     * seconds. laser_token_settle() does not wait for such a drive again,
+     * see settle_entry() in ready.c. Written and read under io_lock. */
     int             wait_silent;
 
     /* Set once the drive has failed to answer GET EVENT STATUS NOTIFICATION
@@ -551,8 +551,12 @@ int laser_get_max_lun(laser_entry_t *entry);
  * Linux's sr driver locks the tray while the disc is mounted, and unlocks it
  * on unmount. Once registration has detached that driver, its unlock can no
  * longer reach the drive, and the lock - held by the drive's firmware - would
- * outlive VLC until the drive is unplugged. Called at registration when the
- * kernel driver was detached. Best-effort; takes entry->io_lock.
+ * outlive VLC until the drive is unplugged. So would a lock a consumer set
+ * (laser_media_lock()) in a process killed before it lifted it: the next
+ * process finds the kernel driver already detached, and the tray locked.
+ * Called at every registration, after the readiness wait - but not on a drive
+ * that answered nothing to it, unless the kernel driver was detached.
+ * Best-effort; takes entry->io_lock.
  */
 void laser_allow_medium_removal(laser_entry_t *entry);
 

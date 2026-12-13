@@ -1,3 +1,7 @@
+2026-12-XX: version 0.4.1
+    - Add laser_unit_ready(), to do one TEST UNIT READY
+    - Improve waiting for a drive waiking up (again)
+
 2026-12-08: version 0.4.0
     - Add a filesystem API for data discs
     - Patch libudfread to make it compatible with sparable partition maps

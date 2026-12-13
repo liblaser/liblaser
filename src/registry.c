@@ -541,10 +541,6 @@ static laser_entry_t *laser_register(int fd, laser_status_t *why)
         goto err_iface;
     }
 
-    /* The detached kernel driver may have left the tray locked. */
-    if (entry->kernel_driver_detached)
-        laser_allow_medium_removal(entry);
-
     /* Some firmware fails a READ that arrives before spin-up instead of
      * starting it, so wait before anything reads. */
     if (laser_wait_until_ready(entry)) {
@@ -558,6 +554,17 @@ static laser_entry_t *laser_register(int fd, laser_status_t *why)
         *why = LASER_ERR_CANCELLED;
         goto err_iface;
     }
+
+    /* The tray may have been left locked: by the kernel driver detached
+     * above, or by a consumer of an earlier process, killed while it played
+     * - the lock is the drive's, and outlives both. No consumer of this one
+     * holds a lock yet: this is the first claim. Not on a drive that answered
+     * nothing to the whole wait, which would cost one more round of timeouts
+     * for nothing - unless its kernel driver locked it, as before.
+     * wait_silent is read without io_lock: the entry is not published yet,
+     * and nobody else uses it. */
+    if (!entry->wait_silent || entry->kernel_driver_detached)
+        laser_allow_medium_removal(entry);
 
     /* The disc found is not news to the first media poll. */
     laser_drop_media_events(entry);

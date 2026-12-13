@@ -349,7 +349,8 @@ void laser_set_abort_cb(laser_abort_cb_t cb, void *opaque);
  *
  * laser_acquire() waits for the medium - up to 30 s on a drive loading a disc,
  * 15 s otherwise - and laser_disc_identify() waits again for a drive found not
- * ready. A drive that never settled in that time answers every later command
+ * ready, unless it answers nothing at all: then laser_unit_ready() says when
+ * it is worth identifying again. A drive that never settled in that time answers every later command
  * the same way, each paying its own retry budget to say so; this says it in
  * one lookup and no command.
  * laser_disc_identify() checks it for that reason.
@@ -848,6 +849,28 @@ typedef struct {
  *         LASER_ERR_IO when the drive answered neither command.
  */
 laser_status_t laser_media_poll(int token, laser_media_status_t *out);
+
+/**
+ * Whether the drive answers ready now: one TEST UNIT READY, no wait.
+ *
+ * For a drive whose readiness wait ran out (laser_token_not_ready()) - one
+ * spinning up behind a bridge that answers nothing meanwhile, past the
+ * registration's ceiling. Its media poll answers again before it is ready,
+ * and a drive with media events may report no new medium once it is: its
+ * event was lost while it said nothing. This says when to identify the disc
+ * again; ready, the drive is no longer "not ready" either.
+ *
+ * Skipped like a poll when another consumer's command holds the drive, or
+ * one failed moments ago: LASER_ERR_BUSY. A UNIT ATTENTION is consumed, and
+ * a medium gone or changed raises laser_media_generation().
+ *
+ * @param token the registry token; a claim must be held.
+ * @return 1 if ready, 0 if the drive answered not ready - no medium, tray
+ *         open, still loading - or a negative laser_status_t:
+ *         LASER_ERR_BUSY, LASER_ERR_NO_DEVICE, LASER_ERR_CANCELLED,
+ *         LASER_ERR_NO_SUCH_TOKEN, or LASER_ERR_IO when it answered nothing.
+ */
+int laser_unit_ready(int token);
 
 /**
  * A count that changes whenever the drive is seen without the medium it had,

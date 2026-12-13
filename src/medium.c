@@ -21,8 +21,8 @@
  * Inc., 51 Franklin Street, Fifth Floor, Boston MA 02110-1301, USA.
  *****************************************************************************
  * What the drive says of the disc in its tray: the media poll (GET EVENT
- * STATUS NOTIFICATION, or TEST UNIT READY on a drive without it), the tray
- * lock, eject, the capacity, and whether the disc's DVD region matches the
+ * STATUS NOTIFICATION, or TEST UNIT READY on a drive without it), whether
+ * the unit is ready, the tray lock, eject, the capacity, and whether the disc's DVD region matches the
  * drive's.
  *****************************************************************************/
 
@@ -584,6 +584,73 @@ laser_status_t laser_media_poll(int token, laser_media_status_t *out)
     laser_status_t st = media_poll_entry(entry, token, out);
     laser_unpin(entry);
     return st;
+}
+
+/* One TEST UNIT READY, with the poll's manners: skipped when another command
+ * holds the drive or one failed moments ago (poll_lock()). A UNIT ATTENTION
+ * alone is asked again at once, as the poll does: reported, it is cleared,
+ * and most often says the drive has just loaded its medium. A medium gone or
+ * changed is said to every consumer of the token, as the readiness wait
+ * does. */
+static int unit_ready_entry(laser_entry_t *entry, int token)
+{
+    if (laser_is_cancelled(entry))
+        return LASER_ERR_CANCELLED;
+    if (entry->device_gone)
+        return LASER_ERR_NO_DEVICE;
+    if (!poll_lock(entry))
+        return LASER_ERR_BUSY;
+
+    const int was_not_ready = entry->wait_state != LASER_WAIT_READY;
+    uint8_t sense_key = 0xff, asc = 0, ascq = 0;
+    int rc = -1;
+    for (int attempt = 1; attempt <= 2; attempt++) {
+        sense_key = 0xff;
+        rc = laser_test_unit_ready_locked(entry, &sense_key, &asc, &ascq);
+        if (rc == 0 || rc == BOT_FAIL_NO_DEVICE ||
+            sense_key != SCSI_SENSE_KEY_UNIT_ATTENTION)
+            break;
+        /* With the tray locked, the same disc: see tray_locked. */
+        if (asc == SCSI_ASC_MEDIUM_MAY_HAVE_CHANGED &&
+            ascq == SCSI_ASCQ_MEDIUM_MAY_HAVE_CHANGED && !entry->tray_locked)
+            laser_disc_changed_locked(entry);
+    }
+
+    if (rc != 0 && rc != BOT_FAIL_NO_DEVICE) {
+        const medium_sense_t medium = laser_medium_sense(sense_key, asc, ascq);
+        if (medium == MEDIUM_SENSE_ABSENT || medium == MEDIUM_SENSE_TRAY_OPEN)
+            laser_disc_changed_locked(entry);
+    }
+    /* Ready now: the "never became ready" of a wait that ran out no longer
+     * holds - the next laser_token_settle() need not wait. */
+    if (rc == 0)
+        entry->wait_state = LASER_WAIT_READY;
+    pthread_mutex_unlock(&entry->io_lock);
+
+    if (rc == BOT_FAIL_NO_DEVICE) {
+        entry->device_gone = 1;
+        return LASER_ERR_NO_DEVICE;
+    }
+    if (rc == 0) {
+        if (was_not_ready)
+            LOGI("token=%d: unit ready now, after its wait ran out", token);
+        return 1;
+    }
+    /* Not answered at all: no sense, the drive saying nothing. */
+    return sense_key == 0xff ? LASER_ERR_IO : 0;
+}
+
+int laser_unit_ready(int token)
+{
+    /* Pinned, as laser_media_poll(): the claim may be released from another
+     * thread meanwhile. */
+    laser_entry_t *entry = laser_pin(token);
+    if (entry == NULL)
+        return LASER_ERR_NO_SUCH_TOKEN;
+
+    const int ready = unit_ready_entry(entry, token);
+    laser_unpin(entry);
+    return ready;
 }
 
 laser_status_t laser_media_lock(int token, int locked)
