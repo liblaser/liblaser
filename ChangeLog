@@ -1,3 +1,6 @@
+2026-12-17: version 0.4.2
+    - Improve waiting for a drive waiking up (one more time)
+
 2026-12-15: version 0.4.1
     - Add laser_unit_ready(), to do one TEST UNIT READY
     - Improve waiting for a drive waiking up (again)
