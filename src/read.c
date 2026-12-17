@@ -100,7 +100,8 @@
  * or a playback started after a classification: the drive may have spun
  * down meanwhile, and a read going unanswered while it spins up again is not
  * a damaged part of the disc. 20 s: far longer than a stream's reads ever
- * leave between them. See in_stream(). */
+ * leave between them. See in_stream(). The drive left this long without any
+ * read has its disc started before the next: see wake_disc(). */
 #define LASER_STREAM_IDLE_MS 20000
 
 /* Build the CDB for one chunk - the only thing the two public helpers below
@@ -515,6 +516,62 @@ static void stream_reached(laser_entry_t *entry, uint32_t end)
     entry->stream_end = end;
     entry->stream_at_ms = now;
     pthread_mutex_unlock(&entry->learnt_lock);
+}
+
+/* Starts the disc before a read, when the drive has had none for
+ * LASER_STREAM_IDLE_MS: START STOP UNIT, START, without IMMED - answered once
+ * the disc spins, through the command layer's wait for a drive becoming
+ * ready, and its retries for one answering nothing meanwhile.
+ *
+ * A drive that went to sleep and is woken by a read alone may come back only
+ * halfway: a BD drive read block 0 after one failure, then failed every seek
+ * into the disc's second layer with NO SEEK COMPLETE, for minutes, a damaged
+ * disc to all appearances - until a classification, starting the disc, woke
+ * it properly. Asked of a drive whose disc already spins, it is answered at
+ * once.
+ *
+ * Once per idle period, whatever the number of consumers: the first read
+ * after it claims the wake-up. Not while the last readiness wait has not seen
+ * the drive ready - one spinning up in silence is left to it, see
+ * laser_token_settle().
+ *
+ * Returns 0, or LASER_ERR_MEDIA_GONE, LASER_ERR_NO_DEVICE or
+ * LASER_ERR_CANCELLED, which end the read. */
+static int wake_disc(laser_entry_t *entry, int token)
+{
+    static const uint8_t start[6] = { 0x1b, 0x00, 0x00, 0x00, 0x01 /* START */, 0x00 };
+
+    const int64_t now = laser_monotonic_ms_now();
+    pthread_mutex_lock(&entry->learnt_lock);
+    const int first = entry->last_read_ms == 0;
+    const int64_t idle_ms = now - entry->last_read_ms;
+    const int idle = idle_ms > LASER_STREAM_IDLE_MS;
+    if (idle) {
+        entry->last_read_ms = now;
+    }
+    pthread_mutex_unlock(&entry->learnt_lock);
+
+    if (!idle || atomic_load(&entry->wait_state) != LASER_WAIT_READY) {
+        return 0;
+    }
+    if (laser_must_stop(entry)) {
+        return (int)LASER_ERR_CANCELLED;
+    }
+    const laser_status_t st = laser_scsi_cdb(token, start, sizeof(start), NULL,
+                                             0, 0, NULL);
+    if (read_must_end(st)) {
+        return (int)st;
+    }
+    const int64_t took = laser_monotonic_ms_now() - now;
+    if (first) {
+        LOGI("token=%d: first read: disc started first (%lld ms)%s", token,
+             (long long)took, st == LASER_OK ? "" : ", the start not confirmed");
+    } else {
+        LOGI("token=%d: no read for %llds: disc started first (%lld ms)%s",
+             token, (long long)(idle_ms / 1000), (long long)took,
+             st == LASER_OK ? "" : ", the start not confirmed");
+    }
+    return 0;
 }
 
 /* How many blocks from @p lba a skip records: @p first, or twice the skip
@@ -932,6 +989,10 @@ int laser_refused_for_good(int token, uint32_t lba)
  * meanwhile, and a read it leaves unanswered while it spins up again is
  * tried again, not skipped as a damaged part of the disc.
  *
+ * A DRIVE LEFT ALONE HAS ITS DISC STARTED. Before the first read after
+ * LASER_STREAM_IDLE_MS without any, made ahead or not - not a probe's: see
+ * wake_disc().
+ *
  * A BAND OF THE DISC IS CROSSED. Each of those skips doubles the one before
  * in the same band - see LASER_SKIP_BLOCKS - so that a band that does not
  * read at all is crossed in a dozen failures, or the title ended at the
@@ -1007,6 +1068,14 @@ static int read_chunked_entry(laser_entry_t *entry, int token, uint32_t lba,
     /* Whether a chunk not answered, landing, has been sent again. */
     int unanswered_again = 0;
 
+    /* A drive left alone: its disc started first. */
+    if (entry != NULL && !probe) {
+        const int r = wake_disc(entry, token);
+        if (r < 0) {
+            return r;
+        }
+    }
+
     while (blocks_done < num_blocks) {
         /* Re-read every time round: another thread on the same drive may
          * have lowered it. */
@@ -1069,6 +1138,9 @@ static int read_chunked_entry(laser_entry_t *entry, int token, uint32_t lba,
                 atomic_fetch_add(&entry->reads_failed, 1);
             if (ms > atomic_load(&entry->reads_longest_ms))
                 atomic_store(&entry->reads_longest_ms, ms);
+            pthread_mutex_lock(&entry->learnt_lock);
+            entry->last_read_ms = laser_monotonic_ms_now();
+            pthread_mutex_unlock(&entry->learnt_lock);
         }
 
         if (st != LASER_OK) {

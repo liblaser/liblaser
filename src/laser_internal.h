@@ -201,6 +201,12 @@ typedef struct {
      * stopped - no longer carries on, its next read lands. Under
      * learnt_lock. */
     int64_t  stream_at_ms;
+    /* When a read was last sent to the drive, on CLOCK_MONOTONIC in
+     * milliseconds, whatever came of it; 0 before the first. The first read
+     * after LASER_STREAM_IDLE_MS without one starts the disc first - a drive
+     * woken by a read alone failed its seeks for minutes. See wake_disc() in
+     * read.c. Under learnt_lock. */
+    int64_t  last_read_ms;
 
     /* Single blocks a READ(10) was refused on - a positional status, see
      * laser_status_is_positional() - with the status, and how many times:
