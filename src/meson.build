@@ -30,6 +30,7 @@ laser_public_symbols = [
     'laser_disc_identify_lang',
     'laser_media_poll',
     'laser_unit_ready',
+    'laser_wake',
     'laser_media_lock',
     'laser_media_eject',
     'laser_media_generation',

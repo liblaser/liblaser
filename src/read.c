@@ -535,8 +535,11 @@ static void stream_reached(laser_entry_t *entry, uint32_t end)
  * the drive ready - one spinning up in silence is left to it, see
  * laser_token_settle().
  *
- * Returns 0, or LASER_ERR_MEDIA_GONE, LASER_ERR_NO_DEVICE or
- * LASER_ERR_CANCELLED, which end the read. */
+ * Also asked for on its own, by laser_wake().
+ *
+ * Returns 1 if the disc was started, 0 if there was no need, or
+ * LASER_ERR_MEDIA_GONE, LASER_ERR_NO_DEVICE or LASER_ERR_CANCELLED, which
+ * end the read. */
 static int wake_disc(laser_entry_t *entry, int token)
 {
     static const uint8_t start[6] = { 0x1b, 0x00, 0x00, 0x00, 0x01 /* START */, 0x00 };
@@ -571,7 +574,18 @@ static int wake_disc(laser_entry_t *entry, int token)
              token, (long long)(idle_ms / 1000), (long long)took,
              st == LASER_OK ? "" : ", the start not confirmed");
     }
-    return 0;
+    return 1;
+}
+
+int laser_wake(int token)
+{
+    laser_entry_t *entry = laser_pin(token);
+    if (entry == NULL) {
+        return (int)LASER_ERR_NO_SUCH_TOKEN;
+    }
+    int r = wake_disc(entry, token);
+    laser_unpin(entry);
+    return r;
 }
 
 /* How many blocks from @p lba a skip records: @p first, or twice the skip

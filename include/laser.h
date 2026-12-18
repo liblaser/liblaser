@@ -875,6 +875,25 @@ laser_status_t laser_media_poll(int token, laser_media_status_t *out);
 int laser_unit_ready(int token);
 
 /**
+ * Start the disc, if the drive has read nothing for 20 seconds: what the
+ * next read would do first (see laser_read_blocks()), done before it. For a
+ * player resuming after a pause - the drive may have gone to sleep - whose
+ * clock would run while its first read waits seconds for the disc to spin:
+ * it waits for this first, and plays then.
+ *
+ * START STOP UNIT, answered once the disc spins: seconds on a drive that
+ * went to sleep, at once on one whose disc spins. The next read does not
+ * start the disc again. Nothing is sent to a drive whose last readiness
+ * wait did not see it ready (laser_token_not_ready()).
+ *
+ * @param token the registry token; a claim must be held.
+ * @return 1 if the disc was started, 0 if there was no need, or
+ *         LASER_ERR_NO_SUCH_TOKEN, LASER_ERR_NO_DEVICE, LASER_ERR_MEDIA_GONE
+ *         or LASER_ERR_CANCELLED.
+ */
+int laser_wake(int token);
+
+/**
  * A count that changes whenever the drive is seen without the medium it had,
  * or with another.
  *
