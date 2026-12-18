@@ -1,4 +1,4 @@
-2026-12-17: version 0.4.2
+2026-12-18: version 0.4.2
     - Add laser_wake() to start the disc before a resume
     - Improve waiting for a drive waiking up (one more time)
 
