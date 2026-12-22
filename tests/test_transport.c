@@ -652,6 +652,40 @@ static void once(void)
     CHECK(first_in_timeout == DATA_PHASE_TIMEOUT_MS);
 }
 
+/* Every command passes, with no data. */
+static void passes(const uint8_t *cdb, int nth)
+{
+    (void) cdb;
+    (void) nth;
+    queue_status(0);
+}
+
+/* START STOP UNIT, @p immed or not, with the time its status was given. */
+static unsigned start_status_time(int immed)
+{
+    const uint8_t cdb[6] = { 0x1b, (uint8_t)immed, 0, 0, 0x01, 0 };
+
+    begin(immed ? "START STOP UNIT, IMMED: the usual time for its status"
+                : "START STOP UNIT, not IMMED: the time of a spin-up", passes);
+    CHECK(laser_scsi_cdb(1, cdb, sizeof(cdb), NULL, 0, 0, NULL) == LASER_OK);
+    const unsigned timeout = first_in_timeout;
+
+    /* And as the library sends it itself. */
+    begin("the same, from the library", passes);
+    pthread_mutex_lock(&entry.io_lock);
+    CHECK(laser_command_locked(&entry, cdb, sizeof(cdb), NULL, 0, NULL, NULL,
+                               NULL, NULL, NULL) == 0);
+    pthread_mutex_unlock(&entry.io_lock);
+    CHECK(first_in_timeout == timeout);
+    return timeout;
+}
+
+static void timeouts(void)
+{
+    CHECK(start_status_time(0) == SLOW_CSW_PHASE_TIMEOUT_MS);
+    CHECK(start_status_time(1) == CSW_PHASE_TIMEOUT_MS);
+}
+
 static void speed(void)
 {
     begin("2x asked of a drive holding a DVD", drive_with_a_dvd);
@@ -739,6 +773,7 @@ int main(void)
     deferred_sense();
     unanswered_reads();
     once();
+    timeouts();
     speed();
     unit_ready();
 

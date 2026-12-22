@@ -666,7 +666,7 @@ static int inquiry_pdt(laser_entry_t *entry, int attempts, uint8_t *pdt)
         pthread_mutex_lock(&entry->io_lock);
         entry->probe_timeouts = 1;
         int rc = laser_bot_send_locked(entry, cdb, sizeof(cdb),
-                                       inq, sizeof(inq), 1, &actual, NULL);
+                                       inq, sizeof(inq), 1, 0, &actual, NULL);
         entry->probe_timeouts = 0;
         pthread_mutex_unlock(&entry->io_lock);
 

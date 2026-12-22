@@ -101,7 +101,7 @@ _Static_assert(sizeof(bot_csw_t) == USB_BOT_CSW_SIZE,
  * that. The spin-up wait's own ceiling (LASER_SPINUP_MAX_WALL_MS in
  * ready.c).
  *
- * Used while entry->slow_status is set, under io_lock. */
+ * Used for the commands status_is_slow() names. */
 #define SLOW_CSW_PHASE_TIMEOUT_MS  15000
 
 /* A READ's data phase. A drive retries a sector it reads with difficulty
@@ -118,7 +118,7 @@ _Static_assert(sizeof(bot_csw_t) == USB_BOT_CSW_SIZE,
  * transfer waited for again is harmless while nothing came of it: the drive
  * has not started sending. Once data flows, the rest is waited for at once.
  *
- * Used while entry->long_data is set, under io_lock.
+ * Used for a command sent with BOT_DATA_TIMEOUT_READ.
  *
  * Overridable, for the tests: a drive that does not answer would otherwise
  * cost them 30 real seconds each time. */
@@ -239,6 +239,14 @@ static void bot_clear_stall(laser_entry_t *entry, unsigned char endpoint)
     }
 }
 
+/* Whether this command does its work before its status, with no data phase
+ * to wait in: see SLOW_CSW_PHASE_TIMEOUT_MS. START STOP UNIT (1Bh) without
+ * IMMED - with it, the drive answers at once and works afterwards. */
+static int status_is_slow(const uint8_t *cdb, int cdb_len)
+{
+    return cdb_len >= 6 && cdb[0] == 0x1b && (cdb[1] & 0x01) == 0;
+}
+
 /* ============================================================================
  * One BOT transaction: CBW, data phase (either direction), CSW.
  *
@@ -250,6 +258,7 @@ static void bot_clear_stall(laser_entry_t *entry, unsigned char endpoint)
 int laser_bot_send_locked(laser_entry_t *entry,
                           const uint8_t *cdb, int cdb_len,
                           uint8_t *data, int data_len, int data_in,
+                          unsigned data_timeout_ms,
                           int *actual_len, int *csw_status)
 {
     bot_cbw_t cbw;
@@ -273,12 +282,13 @@ int laser_bot_send_locked(laser_entry_t *entry,
                                    : CBW_PHASE_TIMEOUT_MS;
     const unsigned int data_timeout = entry->probe_timeouts
                                     ? PROBE_DATA_PHASE_TIMEOUT_MS
-                                    : entry->data_timeout_ms != 0
-                                    ? entry->data_timeout_ms
+                                    : data_timeout_ms != 0 &&
+                                      data_timeout_ms != BOT_DATA_TIMEOUT_READ
+                                    ? data_timeout_ms
                                     : DATA_PHASE_TIMEOUT_MS;
     const unsigned int csw_timeout = entry->probe_timeouts
                                    ? PROBE_CSW_PHASE_TIMEOUT_MS
-                                   : entry->slow_status
+                                   : status_is_slow(cdb, cdb_len)
                                    ? SLOW_CSW_PHASE_TIMEOUT_MS
                                    : CSW_PHASE_TIMEOUT_MS;
 
@@ -346,9 +356,8 @@ int laser_bot_send_locked(laser_entry_t *entry,
 
     if (data_len > 0 && data) {
         unsigned char ep = data_in ? entry->ep_in : entry->ep_out;
-        const int long_read = entry->long_data && data_in &&
-                              !entry->probe_timeouts &&
-                              entry->data_timeout_ms == 0;
+        const int long_read = data_timeout_ms == BOT_DATA_TIMEOUT_READ &&
+                              data_in && !entry->probe_timeouts;
         int stopped = 0;
 
         if (long_read) {

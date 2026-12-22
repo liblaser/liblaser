@@ -25,6 +25,7 @@
 #ifndef LASER_INTERNAL_H
 #define LASER_INTERNAL_H
 
+#include <limits.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <sys/types.h>
@@ -340,27 +341,9 @@ typedef struct {
      * the command, under io_lock. */
     int probe_timeouts;
 
-    /** Nonzero while a command that does its work before its status, with
-     * no data phase to wait in, is in flight - START STOP UNIT without
-     * IMMED, which answers once the disc spins: lengthens the BOT status
-     * timeout. Set and cleared around the command, under io_lock. */
-    int slow_status;
-
-    /** Nonzero while a read - READ(10), READ CD - is in flight: its data
-     * phase gets READ_DATA_PHASE_TIMEOUT_MS, waited for in slices between
-     * which the abort check is asked (see bot.c). Set and cleared around the
-     * command, under io_lock. */
-    int long_data;
-
-    /** Nonzero while a command laser_scsi_cdb_once() gives a time of its
-     * own is in flight: its data phase's, in milliseconds, in place of the
-     * usual - a read's included. Set and cleared around the command, under
-     * io_lock. */
-    unsigned data_timeout_ms;
-
-    /** Set by laser_bot_send_locked() when such a read's data phase ran out
-     * of that time: the drive had all a read is given, and the read is not
-     * sent again. Cleared at the start of every transaction, under
+    /** Set by laser_bot_send_locked() when the data phase of a read, given
+     * BOT_DATA_TIMEOUT_READ, ran out of that time: the drive had all a read is
+     * given, and the read is not sent again. Cleared at the start of every transaction, under
      * io_lock. */
     int read_timed_out;
 
@@ -754,13 +737,18 @@ int laser_probe_lun(laser_entry_t *entry);
  * nothing of the sectors. */
 #define BOT_FAIL_CANCELLED   (-5)
 
+/** laser_bot_send_locked()'s data_timeout_ms for a read of the disc: its data
+ * phase gets READ_DATA_PHASE_TIMEOUT_MS, waited for in slices between which
+ * laser_must_stop() is asked - see bot.c. */
+#define BOT_DATA_TIMEOUT_READ  UINT_MAX
+
 /**
  * Perform exactly one Bulk-Only transaction: CBW, data phase in either
  * direction, CSW - and, where BBB requires it, the Reset Recovery that must
  * follow before any other command is sent.
  *
- * Knows nothing about what the CDB means; retries, sense data and
- * idempotency are scsi.c's, decided on this return value:
+ * Knows nothing about what the CDB means, but for the one command whose
+ * status takes long (see bot.c); retries, sense data and idempotency are scsi.c's, decided on this return value:
  *
  *   0                     the command completed and the CSW says PASS
  *   BOT_FAIL_NOT_SENT     the drive never executed it; replay is free
@@ -773,6 +761,10 @@ int laser_probe_lun(laser_entry_t *entry);
  *                         data phase or the CSW. Replaying is only safe for
  *                         commands that are idempotent.
  *
+ * @param data_timeout_ms how long the data phase may take: 0 for the usual
+ *        time, BOT_DATA_TIMEOUT_READ for a read of the disc, or a time in
+ *        milliseconds. A probe's, shorter, takes over any of them: see
+ *        laser_entry_t::probe_timeouts.
  * @param csw_status optional, may be NULL. Receives the raw bCSWStatus of
  *        THIS call, or -1 when no valid CSW was received, in which case
  *        REQUEST SENSE has no completed command to explain. An out-parameter
@@ -784,6 +776,7 @@ int laser_probe_lun(laser_entry_t *entry);
 int laser_bot_send_locked(laser_entry_t *entry,
                           const uint8_t *cdb, int cdb_len,
                           uint8_t *data, int data_len, int data_in,
+                          unsigned data_timeout_ms,
                           int *actual_len, int *csw_status);
 
 #endif /* LASER_INTERNAL_H */

@@ -108,7 +108,7 @@ static int request_sense_locked(laser_entry_t *entry,
     int actual_len = 0;
 
     if (laser_bot_send_locked(entry, cdb, sizeof(cdb), buffer, sizeof(buffer),
-                                1, &actual_len, NULL) < 0) {
+                                1, 0, &actual_len, NULL) < 0) {
         return -1;
     }
     /* The response code says where the three values are, and whose they
@@ -197,14 +197,6 @@ static int request_sense_locked(laser_entry_t *entry,
     }
 }
 
-/* Whether this command does its work before its status, with no data phase
- * to wait in: see laser_entry_t::slow_status. START STOP UNIT (1Bh) without
- * IMMED - with it, the drive answers at once and works afterwards. */
-static int cdb_status_is_slow(const uint8_t *cdb, int cdb_len)
-{
-    return cdb_len >= 6 && cdb[0] == 0x1b && (cdb[1] & 0x01) == 0;
-}
-
 /* See scsi_internal.h. */
 int laser_command_locked(laser_entry_t *entry, const uint8_t *cdb,
                          int cdb_len, uint8_t *data, int data_len,
@@ -212,10 +204,8 @@ int laser_command_locked(laser_entry_t *entry, const uint8_t *cdb,
                          uint8_t *sense_key, uint8_t *asc, uint8_t *ascq)
 {
     int status = -1;
-    entry->slow_status = cdb_status_is_slow(cdb, cdb_len);
     int rc = laser_bot_send_locked(entry, cdb, cdb_len, data, data_len,
-                                   data_len > 0, actual_len, &status);
-    entry->slow_status = 0;
+                                   data_len > 0, 0, actual_len, &status);
     if (csw_status != NULL)
         *csw_status = status;
 
@@ -604,6 +594,10 @@ static laser_status_t scsi_cdb(int token, const uint8_t *cdb, int cdb_len,
     const int is_read = describe_read(cdb, cdb_len, where, sizeof(where),
                                       &read_lba, &read_count);
     int resets_in_a_row = 0;
+    /* A read's own time, unless the caller gives another. */
+    const unsigned data_timeout = limits->data_timeout_ms != 0
+                                ? limits->data_timeout_ms
+                                : is_read ? BOT_DATA_TIMEOUT_READ : 0;
     /* A read made ahead (see below): given up on when the reader jumps
      * elsewhere, which is routine and not logged. */
     const int ahead = is_read && max_resets < LASER_READ_MAX_RESETS;
@@ -638,14 +632,9 @@ static laser_status_t scsi_cdb(int token, const uint8_t *cdb, int cdb_len,
         struct timespec xfer_started;
         clock_gettime(CLOCK_MONOTONIC, &xfer_started);
 
-        entry->slow_status = cdb_status_is_slow(cdb, cdb_len);
-        entry->long_data = is_read;
-        entry->data_timeout_ms = limits->data_timeout_ms;
         int rc = laser_bot_send_locked(entry, cdb, cdb_len, data, data_len,
-                                         data_in, actual_len, &csw_status);
-        entry->data_timeout_ms = 0;
-        entry->long_data = 0;
-        entry->slow_status = 0;
+                                         data_in, data_timeout, actual_len,
+                                         &csw_status);
         if (rc == 0) {
             /* A success after retries is logged: otherwise a drive limping
              * through its budget on every command looks, in the log, like
