@@ -30,7 +30,6 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/types.h>
-#include <time.h>
 
 #include "laser.h"
 #include "laser_disc.h"
@@ -38,122 +37,11 @@
                                 * laser_wait_state(); commands go through
                                 * laser.h only, and the registry's entry is
                                 * never touched here */
-
-#include <udfread.h>
-#include <blockinput.h>
+#include "fs_internal.h"
 
 /* ============================================================================
  * DVD and BD-Video detection, via libudfread
  * ============================================================================ */
-
-/* Blocks read at once for a smaller request of the UDF walk, and kept for
- * the next ones: one command. libudfread reads the filesystem's structures
- * a block at a time - the anchor, the volume descriptors, each directory and
- * each file entry - and they sit together at the start of the volume, or in
- * a Blu-ray's metadata partition. */
-#define UDF_WINDOW_BLOCKS 32
-#define UDF_BLOCK_BYTES   2048
-
-struct scsi_block_input
-{
-    struct udfread_block_input base; /* must be first member */
-    int token;
-
-    /* Latched once the medium or the drive has gone, so that the rest of the
-     * walk fails at once instead of asking the drive again. A drive that left
-     * the bus fails every command instantly, so without this the walk would
-     * fire a burst of dead commands. */
-    bool gone;
-
-    /* The window: UDF_WINDOW_BLOCKS blocks, NULL if there is none; where it
-     * starts and how many blocks of it are valid, 0 when empty. */
-    uint8_t *window;
-    uint32_t window_lba;
-    int window_blocks;
-
-    /* Set while a file's own data is read rather than the filesystem's
-     * structures: no window then. What follows a DVD's IFO is its VOB, whose
-     * sectors a drive refuses until authenticated, and a window reaching
-     * them is a command spent on a refusal. */
-    bool file_data;
-
-    /* For the log: the reads libudfread asked for, those sent to the drive,
-     * and the time spent in them, in milliseconds. */
-    unsigned requests;
-    unsigned commands;
-    int64_t ms;
-};
-
-static int64_t udf_now_ms(void)
-{
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
-}
-
-/* The read itself, through the window when it applies. */
-static int udf_read_blocks(struct scsi_block_input *sbi, uint32_t lba,
-                           void *buf, uint32_t nblocks)
-{
-    if (sbi->window != NULL && !sbi->file_data &&
-        nblocks < UDF_WINDOW_BLOCKS) {
-        bool cached = sbi->window_blocks > 0 && lba >= sbi->window_lba &&
-            (uint64_t)lba + nblocks <=
-                (uint64_t)sbi->window_lba + (uint32_t)sbi->window_blocks;
-
-        if (!cached) {
-            /* Read as a read-ahead is: the blocks past the request are
-             * nobody's yet. One attempt, nothing held against them, and a
-             * window that fails or comes back short takes nothing from the
-             * request, read below as it always was. */
-            sbi->commands++;
-            int got = laser_read_blocks_ahead(sbi->token, lba,
-                                              UDF_WINDOW_BLOCKS, sbi->window);
-            if (got == LASER_ERR_MEDIA_GONE || got == LASER_ERR_NO_DEVICE ||
-                got == LASER_ERR_CANCELLED)
-                return got;
-            sbi->window_lba = lba;
-            sbi->window_blocks = got > 0 ? got : 0;
-            cached = (uint32_t)sbi->window_blocks >= nblocks;
-        }
-
-        if (cached) {
-            memcpy(buf, sbi->window +
-                        (size_t)(lba - sbi->window_lba) * UDF_BLOCK_BYTES,
-                   (size_t)nblocks * UDF_BLOCK_BYTES);
-            return (int)nblocks;
-        }
-    }
-
-    sbi->commands++;
-    return laser_read_blocks(sbi->token, lba, (int)nblocks, buf);
-}
-
-static int udf_read_cb(struct udfread_block_input *bi, uint32_t lba,
-                       void *buf, uint32_t nblocks, int flags)
-{
-    (void) flags;
-    struct scsi_block_input *sbi = (struct scsi_block_input *)bi;
-
-    if (sbi->gone)
-        return -1;
-
-    sbi->requests++;
-    const int64_t started = udf_now_ms();
-    int ret = udf_read_blocks(sbi, lba, buf, nblocks);
-    sbi->ms += udf_now_ms() - started;
-
-    /* The callback has room for two outcomes only. The terminal statuses are
-     * acted on here; a short read is a failure, since half a metadata
-     * structure is no answer. */
-    if (ret == LASER_ERR_MEDIA_GONE || ret == LASER_ERR_NO_DEVICE)
-        sbi->gone = true;
-
-    if (ret != (int)nblocks)
-        return -1;
-
-    return ret;
-}
 
 /** Copy a NUL-terminated UTF-8 string into a laser_disc_t field of
  * @p dst_size bytes, truncating on a sequence boundary rather than on a byte,
@@ -175,23 +63,16 @@ static void copy_utf8(char *dst, size_t dst_size, const char *src)
     dst[len] = '\0';
 }
 
-static uint32_t udf_size_cb(struct udfread_block_input *bi)
-{
-    /* Unknown; optional per blockinput.h. */
-    (void) bi;
-    return 0;
-}
-
 #define UDF_ZONE_MAGIC_LEN 12
 
 /** Is this DVD zone really there? The directory is not enough: many pressed
  * DVD-Videos carry an empty /AUDIO_TS. The zone's manager file must open
  * with its identifier, which is what libdvdread checks at open time.
  *
- * @param sbi   the volume's input, told that the read is of a file's data
+ * @param in    the volume's input, told that the read is of a file's data
  * @param path  the zone's manager file, absolute on the UDF volume
  * @param magic its identifier, exactly UDF_ZONE_MAGIC_LEN bytes */
-static bool udf_zone_present(udfread *udf, struct scsi_block_input *sbi,
+static bool udf_zone_present(udfread *udf, laser_udf_input_t *in,
                              const char *path, const char *magic)
 {
     UDFFILE *f = udfread_file_open(udf, path);
@@ -199,9 +80,9 @@ static bool udf_zone_present(udfread *udf, struct scsi_block_input *sbi,
         return false;
 
     char buf[UDF_ZONE_MAGIC_LEN];
-    sbi->file_data = true;
+    in->file_data = true;
     ssize_t got = udfread_file_read(f, buf, sizeof(buf));
-    sbi->file_data = false;
+    in->file_data = false;
     udfread_file_close(f);
 
     return got == (ssize_t)sizeof(buf)
@@ -323,33 +204,6 @@ static bool cp_printable(unsigned long cp)
     return cp >= 0x20 && (cp < 0xD800 || cp > 0xDFFF) && cp <= 0x10FFFF;
 }
 
-/** Append the printable code point @p cp to @p o as UTF-8, and return the
- * byte after it. */
-static char *utf8_put(char *o, unsigned long cp)
-{
-    if (cp < 0x80)
-        *o++ = (char)cp;
-    else if (cp < 0x800)
-    {
-        *o++ = (char)(0xC0 | (cp >> 6));
-        *o++ = (char)(0x80 | (cp & 0x3F));
-    }
-    else if (cp < 0x10000)
-    {
-        *o++ = (char)(0xE0 | (cp >> 12));
-        *o++ = (char)(0x80 | ((cp >> 6) & 0x3F));
-        *o++ = (char)(0x80 | (cp & 0x3F));
-    }
-    else
-    {
-        *o++ = (char)(0xF0 | (cp >> 18));
-        *o++ = (char)(0x80 | ((cp >> 12) & 0x3F));
-        *o++ = (char)(0x80 | ((cp >> 6) & 0x3F));
-        *o++ = (char)(0x80 | (cp & 0x3F));
-    }
-    return o;
-}
-
 /** Is @p s well-formed UTF-8? A file that is not would reach a Java String
  * through the consumer, which must not be handed one. */
 static bool utf8_valid(const unsigned char *s)
@@ -450,7 +304,7 @@ static void xml_decode_text(const char *p, size_t len, char *dst)
             space = false;
         }
         if (is_cp)
-            o = utf8_put(o, cp);
+            o = utf8_put(o, (uint32_t)cp);
         else
             *o++ = c;
     }
@@ -603,40 +457,25 @@ static laser_disc_kind_t detect_udf_disc(int token, const char *const *langs,
     laser_disc_kind_t kind = LASER_DISC_UNKNOWN;
     *mounted = false;
 
-    struct scsi_block_input sbi = {
-            .base = { .close = NULL, .read = udf_read_cb, .size = udf_size_cb },
-            .token = token,
-            .gone = false,
-    };
-
-    udfread *udf = udfread_init();
-    if (udf == NULL)
+    laser_udf_input_t in;
+    udfread *udf;
+    laser_status_t st = laser_udf_open(&in, token, &udf);
+    if (st != LASER_OK)
     {
-        LOGW("token=%d: udfread_init() failed", token);
-        return LASER_DISC_UNKNOWN;
-    }
-
-    /* Without it, every read goes to the drive as asked. */
-    sbi.window = malloc((size_t)UDF_WINDOW_BLOCKS * UDF_BLOCK_BYTES);
-
-    int udf_ret = udfread_open_input(udf, &sbi.base);
-    if (udf_ret != 0)
-    {
-        LOGI("token=%d: no UDF volume (udfread_open_input returned %d, "
-             "medium %s)", token, udf_ret, sbi.gone ? "gone" : "present");
+        LOGI("token=%d: no UDF volume (status %d)", token, (int)st);
     }
     else
     {
         *mounted = true;
 
-        bool has_video = udf_zone_present(udf, &sbi, UDF_VIDEO_ZONE_IFO,
+        bool has_video = udf_zone_present(udf, &in, UDF_VIDEO_ZONE_IFO,
                                           UDF_VIDEO_ZONE_MAGIC);
         LOGI("token=%d: UDF volume opened, %s: %s", token,
              UDF_VIDEO_ZONE_IFO, has_video ? "present" : "absent");
 
         if (has_video)
         {
-            bool has_audio = udf_zone_present(udf, &sbi, UDF_AUDIO_ZONE_IFO,
+            bool has_audio = udf_zone_present(udf, &in, UDF_AUDIO_ZONE_IFO,
                                               UDF_AUDIO_ZONE_MAGIC);
             LOGI("token=%d: %s: %s", token, UDF_AUDIO_ZONE_IFO,
                  has_audio ? "present" : "absent");
@@ -655,7 +494,7 @@ static laser_disc_kind_t detect_udf_disc(int token, const char *const *langs,
             }
             else
             {
-                bool has_audio = udf_zone_present(udf, &sbi, UDF_AUDIO_ZONE_IFO,
+                bool has_audio = udf_zone_present(udf, &in, UDF_AUDIO_ZONE_IFO,
                                                   UDF_AUDIO_ZONE_MAGIC);
                 LOGI("token=%d: %s: %s", token, UDF_AUDIO_ZONE_IFO,
                      has_audio ? "present" : "absent");
@@ -670,14 +509,13 @@ static laser_disc_kind_t detect_udf_disc(int token, const char *const *langs,
             copy_utf8(volume_id, LASER_DISC_VOLUME_ID_MAX, vol_id);
         else
             volume_id[0] = '\0';
-    }
 
-    udfread_close(udf);
-    free(sbi.window);
+        laser_udf_close(&in, udf);
+    }
 
     /* What the window is worth, on this disc and this drive. */
     LOGI("token=%d: UDF walk: %u reads asked, %u sent to the drive, %lld ms",
-         token, sbi.requests, sbi.commands, (long long)sbi.ms);
+         token, in.requests, in.commands, (long long)in.ms);
     return kind;
 }
 
@@ -695,23 +533,10 @@ static laser_disc_kind_t detect_udf_disc(int token, const char *const *langs,
  * reads them, so the track's start offsets the PVD alone.
  * ============================================================================ */
 
-#define ISO_SECTOR_SIZE 2048
-#define ISO_PVD_LBA     16
-
 /* Ceiling on the sectors of one directory walked, an order of magnitude above
  * what a VCD needs: a corrupt length field must not turn the probe into an
  * unbounded run of commands. */
 #define ISO_MAX_DIR_SECTORS 4
-
-/* Offsets within a directory record (ECMA-119 section 9.1). */
-#define ISO_DR_LENGTH        0
-#define ISO_DR_EXTENT_LE     2
-#define ISO_DR_DATA_LEN_LE  10
-#define ISO_DR_FILE_FLAGS   25
-#define ISO_DR_NAME_LEN     32
-#define ISO_DR_NAME         33
-
-#define ISO_FLAG_DIRECTORY  0x02
 
 /** The token to read through, and the start LBA of the track carrying the
  * filesystem, where its PVD is found - from the TOC read_cd_toc() already
@@ -720,14 +545,6 @@ typedef struct {
     int      token;
     uint32_t base;
 } iso_ctx_t;
-
-static uint32_t iso_le32(const uint8_t *p)
-{
-    return (uint32_t)p[0]
-         | ((uint32_t)p[1] << 8)
-         | ((uint32_t)p[2] << 16)
-         | ((uint32_t)p[3] << 24);
-}
 
 /** One 2048-byte sector, or false. Every failure is the same here: the probe
  * stops and reports nothing. */
@@ -760,18 +577,19 @@ static bool iso_find_child(const iso_ctx_t *ctx, uint32_t dir_lba, uint32_t dir_
                            const char *want, bool want_dir,
                            uint32_t *out_lba, uint32_t *out_len)
 {
-    uint32_t sectors = (dir_len + ISO_SECTOR_SIZE - 1) / ISO_SECTOR_SIZE;
+    uint32_t sectors = (dir_len + LASER_FS_BLOCK_BYTES - 1) /
+                       LASER_FS_BLOCK_BYTES;
     if (sectors > ISO_MAX_DIR_SECTORS)
         sectors = ISO_MAX_DIR_SECTORS;
 
     for (uint32_t s = 0; s < sectors; s++)
     {
-        uint8_t sector[ISO_SECTOR_SIZE];
+        uint8_t sector[LASER_FS_BLOCK_BYTES];
         if (!iso_read_sector(ctx, dir_lba + s, sector))
             return false;
 
         unsigned off = 0;
-        while (off < ISO_SECTOR_SIZE)
+        while (off < LASER_FS_BLOCK_BYTES)
         {
             unsigned rec_len = sector[off + ISO_DR_LENGTH];
 
@@ -782,7 +600,7 @@ static bool iso_find_child(const iso_ctx_t *ctx, uint32_t dir_lba, uint32_t dir_
 
             /* Malformed: too short for the fixed part, or running past the
              * sector. */
-            if (rec_len < ISO_DR_NAME || off + rec_len > ISO_SECTOR_SIZE)
+            if (rec_len < ISO_DR_NAME || off + rec_len > LASER_FS_BLOCK_BYTES)
                 break;
 
             unsigned name_len = sector[off + ISO_DR_NAME_LEN];
@@ -815,7 +633,7 @@ static bool iso_find_child(const iso_ctx_t *ctx, uint32_t dir_lba, uint32_t dir_
  * are what VLC's vcd module checks. */
 static bool iso_info_magic_is(const iso_ctx_t *ctx, uint32_t lba, const char *magic)
 {
-    uint8_t sector[ISO_SECTOR_SIZE];
+    uint8_t sector[LASER_FS_BLOCK_BYTES];
     if (!iso_read_sector(ctx, lba, sector))
         return false;
 
@@ -854,8 +672,8 @@ static laser_disc_kind_t detect_iso_video(int token, uint32_t track_lba,
 
     *present = false;
 
-    uint8_t pvd[ISO_SECTOR_SIZE];
-    if (!iso_read_sector(ctx, ctx->base + ISO_PVD_LBA, pvd))
+    uint8_t pvd[LASER_FS_BLOCK_BYTES];
+    if (!iso_read_sector(ctx, ctx->base + ISO_VD_FIRST, pvd))
         return LASER_DISC_UNKNOWN;
 
     /* Type 1, the Primary Volume Descriptor, and the "CD001" identifier:

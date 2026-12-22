@@ -318,15 +318,14 @@ static void log_media_status_locked(laser_entry_t *entry)
  * an entry not yet published; laser_token_settle() may run it again on a
  * published one. Given up when laser_must_stop() says so, asked before
  * anything is sent and on every round - see laser_internal.h for what is
- * left behind. */
-int laser_wait_until_ready(laser_entry_t *entry)
+ * left behind.
+ *
+ * Caller MUST hold entry->io_lock, released while it sleeps. */
+static int wait_until_ready_locked(laser_entry_t *entry)
 {
     const int64_t started = laser_monotonic_ms_now();
 
-    pthread_mutex_lock(&entry->io_lock);
-
     if (laser_must_stop(entry)) {
-        pthread_mutex_unlock(&entry->io_lock);
         return 1;
     }
 
@@ -373,7 +372,6 @@ int laser_wait_until_ready(laser_entry_t *entry)
                  "%d): stopping", entry->token,
                  (long long)(laser_monotonic_ms_now() - started), attempt);
             entry->wait_state = LASER_WAIT_READY;   /* not known */
-            pthread_mutex_unlock(&entry->io_lock);
             return 1;
         }
 
@@ -388,7 +386,6 @@ int laser_wait_until_ready(laser_entry_t *entry)
                  entry->token, (long long)(now - started));
             entry->wait_state = LASER_WAIT_NOT_READY;
             entry->wait_silent = 1;
-            pthread_mutex_unlock(&entry->io_lock);
             return 0;
         }
         if (!last_unanswered)
@@ -398,7 +395,6 @@ int laser_wait_until_ready(laser_entry_t *entry)
             LOGI("token=%d: unit ready (attempt %d, %lldms)",
                  entry->token, attempt, (long long)(now - started));
             entry->wait_state = LASER_WAIT_READY;
-            pthread_mutex_unlock(&entry->io_lock);
             return 0;
         }
 
@@ -417,7 +413,6 @@ int laser_wait_until_ready(laser_entry_t *entry)
             }
 
             entry->wait_state = LASER_WAIT_NOT_READY;
-            pthread_mutex_unlock(&entry->io_lock);
             return 0;
         }
 
@@ -442,8 +437,7 @@ int laser_wait_until_ready(laser_entry_t *entry)
         }
         /* With the tray locked, the same disc: see tray_locked. */
         if (sense_key == SCSI_SENSE_KEY_UNIT_ATTENTION &&
-            asc == SCSI_ASC_MEDIUM_MAY_HAVE_CHANGED &&
-            ascq == SCSI_ASCQ_MEDIUM_MAY_HAVE_CHANGED &&
+            laser_sense_medium_changed(asc, ascq) &&
             !entry->tray_locked) {
             medium_left = 0;
             laser_disc_changed_locked(entry);
@@ -454,7 +448,6 @@ int laser_wait_until_ready(laser_entry_t *entry)
             LOGW("token=%d: the drive asks for manual intervention (attempt "
                  "%d), giving up wait", entry->token, attempt);
             entry->wait_state = LASER_WAIT_NOT_READY;
-            pthread_mutex_unlock(&entry->io_lock);
             return 0;
         }
 
@@ -463,7 +456,6 @@ int laser_wait_until_ready(laser_entry_t *entry)
                  entry->token, attempt);
             log_media_status_locked(entry);
             entry->wait_state = LASER_WAIT_TRAY_OPEN;
-            pthread_mutex_unlock(&entry->io_lock);
             return 0;
         }
 
@@ -481,7 +473,6 @@ int laser_wait_until_ready(laser_entry_t *entry)
                      entry->token, (long long)no_medium_ms, attempt);
                 log_media_status_locked(entry);
                 entry->wait_state = LASER_WAIT_NO_MEDIUM;
-                pthread_mutex_unlock(&entry->io_lock);
                 return 0;
             }
 
@@ -537,8 +528,16 @@ int laser_wait_until_ready(laser_entry_t *entry)
                          : "");
     entry->wait_state = LASER_WAIT_NOT_READY;
     entry->wait_silent = last_unanswered;
-    pthread_mutex_unlock(&entry->io_lock);
     return 0;
+}
+
+/* See laser_internal.h. */
+int laser_wait_until_ready(laser_entry_t *entry)
+{
+    pthread_mutex_lock(&entry->io_lock);
+    const int given_up = wait_until_ready_locked(entry);
+    pthread_mutex_unlock(&entry->io_lock);
+    return given_up;
 }
 
 /* See laser_internal.h. The sense of a failed TEST UNIT READY is read: a
@@ -583,8 +582,7 @@ static void settle_entry(laser_entry_t *entry, int token)
         if (medium == MEDIUM_SENSE_ABSENT ||
             medium == MEDIUM_SENSE_TRAY_OPEN ||
             (sense_key == SCSI_SENSE_KEY_UNIT_ATTENTION &&
-             asc == SCSI_ASC_MEDIUM_MAY_HAVE_CHANGED &&
-             ascq == SCSI_ASCQ_MEDIUM_MAY_HAVE_CHANGED &&
+             laser_sense_medium_changed(asc, ascq) &&
              !entry->tray_locked))
             laser_disc_changed_locked(entry);
     }

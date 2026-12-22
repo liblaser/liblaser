@@ -178,6 +178,13 @@ typedef enum {
 medium_sense_t laser_medium_sense(uint8_t sense_key, uint8_t asc,
                                   uint8_t ascq);
 
+/* 28h/00h, whatever the sense key: the disc may have been swapped. */
+static inline int laser_sense_medium_changed(uint8_t asc, uint8_t ascq)
+{
+    return asc == SCSI_ASC_MEDIUM_MAY_HAVE_CHANGED &&
+           ascq == SCSI_ASCQ_MEDIUM_MAY_HAVE_CHANGED;
+}
+
 /* GET EVENT STATUS NOTIFICATION (opcode 4Ah), media class: the event codes
  * in the low nibble of the descriptor's first byte, the status bits in its
  * second. */

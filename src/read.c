@@ -299,42 +299,28 @@ static int restart_disc(laser_entry_t *entry, int token)
     return 0;
 }
 
-/* Whether the disc may be restarted for a read at @p lba - and counted if
- * so: at most LASER_RESTARTS_PER_AREA times within LASER_LAND_AGAIN_DISTANCE
- * blocks of the first restart of the area. */
-static int may_restart(laser_entry_t *entry, uint32_t lba)
+/* Whether the disc may be restarted for a read at @p lba, and counted if so
+ * and if @p count: at most LASER_RESTARTS_PER_AREA times within
+ * LASER_LAND_AGAIN_DISTANCE blocks of the first restart of the area. */
+static int may_restart(laser_entry_t *entry, uint32_t lba, int count)
 {
-    int ok = 1;
-
     pthread_mutex_lock(&entry->learnt_lock);
     const uint32_t area = entry->restart_area_lba;
     const uint32_t distance = lba > area ? lba - area : area - lba;
-    if (entry->restarts_in_area == 0 || distance >= LASER_LAND_AGAIN_DISTANCE) {
-        entry->restart_area_lba = lba;
-        entry->restarts_in_area = 0;
-    }
-    if (entry->restarts_in_area >= LASER_RESTARTS_PER_AREA) {
-        ok = 0;
-    } else {
+    const int new_area = entry->restarts_in_area == 0 ||
+                         distance >= LASER_LAND_AGAIN_DISTANCE;
+    const int ok = new_area ||
+                   entry->restarts_in_area < LASER_RESTARTS_PER_AREA;
+    if (ok && count) {
+        if (new_area) {
+            entry->restart_area_lba = lba;
+            entry->restarts_in_area = 0;
+        }
         entry->restarts_in_area++;
     }
     pthread_mutex_unlock(&entry->learnt_lock);
 
     return ok;
-}
-
-/* Whether may_restart() would allow a restart for a read at @p lba, nothing
- * counted. */
-static int restarts_left(laser_entry_t *entry, uint32_t lba)
-{
-    pthread_mutex_lock(&entry->learnt_lock);
-    const uint32_t area = entry->restart_area_lba;
-    const uint32_t distance = lba > area ? lba - area : area - lba;
-    const int left = entry->restarts_in_area == 0 ||
-                     distance >= LASER_LAND_AGAIN_DISTANCE ||
-                     entry->restarts_in_area < LASER_RESTARTS_PER_AREA;
-    pthread_mutex_unlock(&entry->learnt_lock);
-    return left;
 }
 
 /* A drive found lost after a restart: the disc is restarted again before
@@ -358,7 +344,7 @@ static int restart_if_pending(laser_entry_t *entry, int token, uint32_t lba)
     if (!pending) {
         return 0;
     }
-    if (!may_restart(entry, lba)) {
+    if (!may_restart(entry, lba, 1)) {
         LOGW("token=%d: LBA %u: the drive lost its way again here, not "
              "restarting the disc another time", token, lba);
         return 0;
@@ -433,7 +419,7 @@ static int land_again(laser_entry_t *entry, int token, uint32_t lba,
     if (r < 0) {
         return r;
     }
-    if (lost && !may_restart(entry, lba)) {
+    if (lost && !may_restart(entry, lba, 1)) {
         LOGW("token=%d: LBA %u: the drive failed LBA %u too - lost its way "
              "again here, not restarting the disc another time", token, lba,
              away);
@@ -649,7 +635,7 @@ static void skip_stretch(laser_entry_t *entry, int token, uint32_t lba,
 static const char *skip_at_once(laser_entry_t *entry, uint32_t lba,
                                 int no_seek)
 {
-    if (no_seek && restarts_left(entry, lba)) {
+    if (no_seek && may_restart(entry, lba, 0)) {
         return NULL;
     }
     if (in_stream(entry, lba)) {
@@ -1128,8 +1114,7 @@ static int read_chunked_entry(laser_entry_t *entry, int token, uint32_t lba,
 
             /* On LASER_ERR_MEDIA_GONE, the command layer has already
              * forgotten what was known of the disc's blocks. */
-            if (st == LASER_ERR_MEDIA_GONE || st == LASER_ERR_NO_DEVICE ||
-                st == LASER_ERR_CANCELLED) {
+            if (read_must_end(st)) {
                 return (int)st;
             }
 

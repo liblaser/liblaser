@@ -1,4 +1,4 @@
-/* disc.c, whole, against discs that are image files: laser_read_blocks()
+/* disc.c, with udf_input.c, against discs that are image files: laser_read_blocks()
  * and laser_read_blocks_ahead() read the image, and the drive's other
  * answers - what kind of medium it holds, its table of contents, whether it
  * is ready - are each case's. libudfread is the real one, linked in: what
@@ -14,6 +14,7 @@
 #include <stdio.h>
 
 #include "../src/disc.c"
+#include "../src/udf_input.c"
 
 #include "check.h"
 
@@ -146,6 +147,11 @@ struct udfread_block_input *block_input_new(void);
 struct udfread_block_input *block_input_new(void)
 {
     return NULL;
+}
+
+int64_t laser_monotonic_ms_now(void)
+{
+    return 0;
 }
 
 /* ---- the cases ---- */

@@ -41,7 +41,8 @@ device registry (`registry.c`), the USB interface and endpoint discovery
 (`usb.c`), the Mass Storage Bulk-Only transport (`bot.c`), the SCSI command
 layer (`scsi.c`, with `ready.c`, `read.c` and `medium.c` beside it), the
 identification of the disc in the drive (`disc.c`) and a data disc's folders
-and files (`fs.c`) — one file per concern.
+and files (`fs.c`), both reading UDF through one input (`udf_input.c`) — one
+file per concern.
 The VLC access module, libdvdcss, libdvdread/libdvdnav and the CD-Audio module
 all reach the drive through it. Retry policy, [LUN](#6-acronyms) selection, sense-code
 interpretation, error semantics and the record of the blocks a disc will not

@@ -1,8 +1,8 @@
-/* The read callback disc.c gives libudfread, against a simulated drive:
+/* The read callback udf_input.c gives libudfread, against a simulated drive:
  * laser_read_blocks() and laser_read_blocks_ahead() are replaced by reads
  * that fill each block with its own address, refuse the blocks from a given
  * one on, and count the commands. libudfread itself is not run: its
- * functions are stubs, there for disc.c to link.
+ * functions are stubs, there for udf_input.c to link.
  *
  * What is tested is the window: which requests it serves without the
  * drive, and that it never costs a request the blocks it asked for. */
@@ -10,7 +10,7 @@
 #include <assert.h>
 #include <stdarg.h>
 
-#include "../src/disc.c"
+#include "../src/udf_input.c"
 
 #include "check.h"
 
@@ -19,16 +19,17 @@
 static int      commands;        /* reads sent, of either kind */
 static int      ahead_commands;  /* of which, as a read-ahead */
 
-/* Blocks from this one on are refused. */
+/* Blocks from this one on are refused, and with what. */
 static uint32_t refused_from = UINT32_MAX;
+static int      refused_with = LASER_ERR_SCRAMBLED;
 
 /* Each block starts with its own address, and is otherwise filled with its
  * low byte. */
 static void fill(uint32_t lba, int count, uint8_t *buffer)
 {
     for (int i = 0; i < count; i++) {
-        uint8_t *block = buffer + (size_t)i * UDF_BLOCK_BYTES;
-        memset(block, (int)((lba + i) & 0xff), UDF_BLOCK_BYTES);
+        uint8_t *block = buffer + (size_t)i * LASER_FS_BLOCK_BYTES;
+        memset(block, (int)((lba + i) & 0xff), LASER_FS_BLOCK_BYTES);
         block[0] = (uint8_t)((lba + i) >> 8);
     }
 }
@@ -36,7 +37,7 @@ static void fill(uint32_t lba, int count, uint8_t *buffer)
 static int filled(const uint8_t *buffer, uint32_t lba, int count)
 {
     for (int i = 0; i < count; i++) {
-        const uint8_t *block = buffer + (size_t)i * UDF_BLOCK_BYTES;
+        const uint8_t *block = buffer + (size_t)i * LASER_FS_BLOCK_BYTES;
         if (block[0] != (uint8_t)((lba + i) >> 8) ||
             block[1] != (uint8_t)((lba + i) & 0xff))
             return 0;
@@ -50,7 +51,7 @@ int laser_read_blocks(int token, uint32_t lba, int count, uint8_t *buffer)
     (void) token;
     commands++;
     if (lba >= refused_from)
-        return LASER_ERR_SCRAMBLED;
+        return refused_with;
     if (lba + (uint32_t)count > refused_from)
         count = (int)(refused_from - lba);
     fill(lba, count, buffer);
@@ -66,48 +67,16 @@ int laser_read_blocks_ahead(int token, uint32_t lba, int count,
     commands++;
     ahead_commands++;
     if (lba + (uint32_t)count > refused_from)
-        return LASER_ERR_SCRAMBLED;
+        return refused_with;
     fill(lba, count, buffer);
     return count;
 }
 
-/* ---- the rest of what disc.c calls ---- */
+/* ---- the rest of what udf_input.c calls ---- */
 
-laser_status_t laser_scsi_cdb(int token, const uint8_t *cdb, int cdb_len,
-                              uint8_t *data, int data_len, int data_in,
-                              int *actual_len)
+int64_t laser_monotonic_ms_now(void)
 {
-    (void) token;
-    (void) cdb;
-    (void) cdb_len;
-    (void) data;
-    (void) data_len;
-    (void) data_in;
-    (void) actual_len;
-    return LASER_ERR_IO;
-}
-
-void laser_log(laser_log_level_t level, const char *fmt, ...)
-{
-    (void) level;
-    (void) fmt;
-}
-
-void laser_token_settle(int token)
-{
-    (void) token;
-}
-
-int laser_wait_state(int token)
-{
-    (void) token;
     return 0;
-}
-
-laser_family_t laser_medium_family(int token)
-{
-    (void) token;
-    return LASER_FAMILY_UNKNOWN;
 }
 
 udfread *udfread_init(void)
@@ -127,66 +96,14 @@ void udfread_close(udfread *udf)
     (void) udf;
 }
 
-const char *udfread_get_volume_id(udfread *udf)
-{
-    (void) udf;
-    return NULL;
-}
-
-UDFDIR *udfread_opendir(udfread *udf, const char *path)
-{
-    (void) udf;
-    (void) path;
-    return NULL;
-}
-
-struct udfread_dirent *udfread_readdir(UDFDIR *dir,
-                                       struct udfread_dirent *entry)
-{
-    (void) dir;
-    (void) entry;
-    return NULL;
-}
-
-void udfread_closedir(UDFDIR *dir)
-{
-    (void) dir;
-}
-
-UDFFILE *udfread_file_open(udfread *udf, const char *path)
-{
-    (void) udf;
-    (void) path;
-    return NULL;
-}
-
-void udfread_file_close(UDFFILE *file)
-{
-    (void) file;
-}
-
-int64_t udfread_file_size(UDFFILE *file)
-{
-    (void) file;
-    return -1;
-}
-
-ssize_t udfread_file_read(UDFFILE *file, void *buffer, size_t bytes)
-{
-    (void) file;
-    (void) buffer;
-    (void) bytes;
-    return -1;
-}
-
 /* ---- the cases ---- */
 
 int main(void)
 {
-    static uint8_t window[UDF_WINDOW_BLOCKS * UDF_BLOCK_BYTES];
-    static uint8_t buffer[64 * UDF_BLOCK_BYTES];
+    static uint8_t window[LASER_UDF_WINDOW_BLOCKS * LASER_FS_BLOCK_BYTES];
+    static uint8_t buffer[64 * LASER_FS_BLOCK_BYTES];
 
-    struct scsi_block_input input = {
+    laser_udf_input_t input = {
         .base   = { .read = udf_read_cb },
         .token  = 1,
         .window = window,
@@ -227,6 +144,8 @@ int main(void)
     CHECK(commands == 2);
     /* And a refused block is a refused block. */
     CHECK(udf_read_cb(bi, 2010, buffer, 1, 0) == -1);
+    CHECK(input.status == LASER_ERR_SCRAMBLED);
+    CHECK(!input.terminal);
     refused_from = UINT32_MAX;
 
     check_case("a file's own data: no window");
@@ -249,6 +168,18 @@ int main(void)
     check_case("the walk's own count of its reads");
     CHECK(input.requests == 15);
     CHECK(input.commands == 10);
+
+    check_case("the disc gone: said over an earlier failure, and nothing sent "
+               "any more");
+    refused_from = 0;
+    refused_with = LASER_ERR_MEDIA_GONE;
+    commands = 0;
+    CHECK(udf_read_cb(bi, 256, buffer, 1, 0) == -1);
+    CHECK(udf_read_cb(bi, 257, buffer, 1, 0) == -1);
+    CHECK(commands == 1);
+    CHECK(input.terminal);
+    laser_udf_reset(&input);
+    CHECK(input.status == LASER_ERR_MEDIA_GONE);
 
     return check_result();
 }

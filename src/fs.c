@@ -37,124 +37,14 @@
 #include "laser_fs.h"
 #include "laser_internal.h"   /* logging, laser_first_data_lba(),
                                 laser_last_session_lba() */
-
-#include <udfread.h>
-#include <blockinput.h>
-
-#define FS_BLOCK_BYTES 2048
-
-/* ============================================================================
- * UDF, through libudfread
- * ============================================================================ */
-
-/* Blocks read at once for a smaller request, and kept for the next ones, as
- * disc.c's walk does: libudfread reads a block at a time, and a folder's
- * file entries, which listing it opens one by one for their sizes, mostly
- * sit together. One command for many of them. */
-#define FS_UDF_WINDOW_BLOCKS 32
-
-struct fs_udf_input
-{
-    struct udfread_block_input base; /* must be first member */
-    int token;
-
-    /* The window: FS_UDF_WINDOW_BLOCKS blocks, NULL if there is none; where
-     * it starts and how many blocks of it are valid, 0 when empty. */
-    uint8_t *window;
-    uint32_t window_lba;
-    int      window_blocks;
-
-    /* The first failure since the last fs_udf_reset(), LASER_OK if none:
-     * libudfread answers NULL for a path missing and for a read failed alike,
-     * and this tells them apart. A terminal status - the disc or the drive
-     * gone, the operation called off - is kept for good: the rest of the
-     * walk fails at once instead of asking the drive again. */
-    int status;
-    bool terminal;
-};
-
-static bool fs_status_is_terminal(int status)
-{
-    return status == LASER_ERR_MEDIA_GONE || status == LASER_ERR_NO_DEVICE ||
-           status == LASER_ERR_CANCELLED || status == LASER_ERR_NO_SUCH_TOKEN;
-}
-
-static int fs_udf_read_blocks(struct fs_udf_input *in, uint32_t lba,
-                              void *buf, uint32_t nblocks)
-{
-    if (in->window != NULL && nblocks < FS_UDF_WINDOW_BLOCKS) {
-        bool cached = in->window_blocks > 0 && lba >= in->window_lba &&
-            (uint64_t)lba + nblocks <=
-                (uint64_t)in->window_lba + (uint32_t)in->window_blocks;
-
-        if (!cached) {
-            /* Read ahead: the blocks past the request are nobody's yet, and
-             * a window that fails takes nothing from the request, read below
-             * as asked. */
-            int got = laser_read_blocks_ahead(in->token, lba,
-                                              FS_UDF_WINDOW_BLOCKS,
-                                              in->window);
-            if (fs_status_is_terminal(got))
-                return got;
-            in->window_lba = lba;
-            in->window_blocks = got > 0 ? got : 0;
-            cached = (uint32_t)in->window_blocks >= nblocks;
-        }
-
-        if (cached) {
-            memcpy(buf, in->window +
-                        (size_t)(lba - in->window_lba) * FS_BLOCK_BYTES,
-                   (size_t)nblocks * FS_BLOCK_BYTES);
-            return (int)nblocks;
-        }
-    }
-
-    return laser_read_blocks(in->token, lba, (int)nblocks, buf);
-}
-
-static int fs_udf_read_cb(struct udfread_block_input *bi, uint32_t lba,
-                          void *buf, uint32_t nblocks, int flags)
-{
-    (void) flags;
-    struct fs_udf_input *in = (struct fs_udf_input *)bi;
-
-    if (in->terminal)
-        return -1;
-
-    int ret = fs_udf_read_blocks(in, lba, buf, nblocks);
-    if (ret == (int)nblocks)
-        return ret;
-
-    /* A short read is a failure: half a structure is no answer. */
-    if (in->status == LASER_OK)
-        in->status = ret < 0 ? ret : LASER_ERR_IO;
-    if (fs_status_is_terminal(ret))
-        in->terminal = true;
-    return -1;
-}
-
-static uint32_t fs_udf_size_cb(struct udfread_block_input *bi)
-{
-    /* Unknown; optional per blockinput.h. */
-    (void) bi;
-    return 0;
-}
-
-/* Before a call into libudfread: a failure of an earlier one is not this
- * one's. A terminal status stays. */
-static void fs_udf_reset(struct fs_udf_input *in)
-{
-    if (!in->terminal)
-        in->status = LASER_OK;
-}
+#include "fs_internal.h"
 
 /* What a call into libudfread that found nothing means: the status of the
  * read that failed, or LASER_ERR_REFUSED when none did - the path is not
  * there. */
-static laser_status_t fs_udf_miss(const struct fs_udf_input *in)
+static laser_status_t fs_udf_miss(const laser_udf_input_t *in)
 {
-    return in->status != LASER_OK ? (laser_status_t)in->status
-                                  : LASER_ERR_REFUSED;
+    return in->status != LASER_OK ? in->status : LASER_ERR_REFUSED;
 }
 
 /* ============================================================================
@@ -174,7 +64,7 @@ struct laser_fs
 
     /* LASER_FS_UDF. */
     udfread *udf;
-    struct fs_udf_input *udf_in;
+    laser_udf_input_t udf_in;
 
     /* LASER_FS_JOLIET and LASER_FS_ISO9660: the root directory's extent. */
     uint32_t root_lba;
@@ -228,8 +118,8 @@ static bool fs_name_is_dot(const char *name)
 
 static laser_status_t udf_list(laser_fs_t *fs, const char *path, fs_list_t *l)
 {
-    struct fs_udf_input *in = fs->udf_in;
-    fs_udf_reset(in);
+    laser_udf_input_t *in = &fs->udf_in;
+    laser_udf_reset(in);
 
     UDFDIR *dir = udfread_opendir(fs->udf, path);
     if (dir == NULL)
@@ -256,7 +146,7 @@ static laser_status_t udf_list(laser_fs_t *fs, const char *path, fs_list_t *l)
                 udfread_file_close(f);
             }
             if (in->terminal) {
-                st = (laser_status_t)in->status;
+                st = in->status;
                 break;
             }
         }
@@ -274,7 +164,7 @@ static laser_status_t udf_list(laser_fs_t *fs, const char *path, fs_list_t *l)
     /* A read failing in the middle cuts the listing short without a word
      * from libudfread: the folder is not reported half read. */
     if (st == LASER_OK && in->status != LASER_OK)
-        st = (laser_status_t)in->status;
+        st = in->status;
     return st;
 }
 
@@ -315,8 +205,8 @@ static laser_status_t udf_file(laser_fs_t *fs, const char *path,
                                uint64_t *size, laser_fs_extent_t **extents,
                                int *count)
 {
-    struct fs_udf_input *in = fs->udf_in;
-    fs_udf_reset(in);
+    laser_udf_input_t *in = &fs->udf_in;
+    laser_udf_reset(in);
 
     UDFFILE *f = udfread_file_open(fs->udf, path);
     if (f == NULL)
@@ -329,8 +219,8 @@ static laser_status_t udf_file(laser_fs_t *fs, const char *path,
     }
 
     *size = (uint64_t)s;
-    const uint64_t blocks64 = ((uint64_t)s + FS_BLOCK_BYTES - 1) /
-                              FS_BLOCK_BYTES;
+    const uint64_t blocks64 = ((uint64_t)s + LASER_FS_BLOCK_BYTES - 1) /
+                              LASER_FS_BLOCK_BYTES;
     if (blocks64 > UINT32_MAX) {
         udfread_file_close(f);
         return LASER_ERR_REFUSED;
@@ -374,7 +264,7 @@ static laser_status_t udf_file(laser_fs_t *fs, const char *path,
     udfread_file_close(f);
 
     if (st == LASER_OK && in->status != LASER_OK)
-        st = (laser_status_t)in->status;
+        st = in->status;
     if (st != LASER_OK) {
         free(v);
         return st;
@@ -387,44 +277,14 @@ static laser_status_t udf_file(laser_fs_t *fs, const char *path,
 
 static laser_status_t udf_mount(laser_fs_t *fs)
 {
-    struct fs_udf_input *in = calloc(1, sizeof(*in));
-    if (in == NULL)
-        return LASER_ERR_IO;
-
-    in->base.read = fs_udf_read_cb;
-    in->base.size = fs_udf_size_cb;
-    in->base.close = NULL;
-    in->token = fs->token;
-    /* Without it, every read goes to the drive as asked. */
-    in->window = malloc((size_t)FS_UDF_WINDOW_BLOCKS * FS_BLOCK_BYTES);
-
-    udfread *udf = udfread_init();
-    if (udf == NULL) {
-        free(in->window);
-        free(in);
-        return LASER_ERR_IO;
-    }
-
-    if (udfread_open_input(udf, &in->base) != 0) {
-        laser_status_t st = in->terminal ? (laser_status_t)in->status
-                                         : LASER_ERR_REFUSED;
-        udfread_close(udf);
-        free(in->window);
-        free(in);
-        return st;
-    }
-
-    fs->udf = udf;
-    fs->udf_in = in;
     fs->type = LASER_FS_UDF;
-    return LASER_OK;
+    return laser_udf_open(&fs->udf_in, fs->token, &fs->udf);
 }
 
 /* ============================================================================
  * ISO 9660 and Joliet
  * ============================================================================ */
 
-#define ISO_VD_FIRST       16
 /* Volume descriptors read before giving up on a terminator: a primary, a
  * Joliet one, a boot record and a few others is all a disc carries. */
 #define ISO_VD_MAX         16
@@ -432,17 +292,7 @@ static laser_status_t udf_mount(laser_fs_t *fs)
 #define ISO_VD_SUPPLEMENTARY 2
 #define ISO_VD_TERMINATOR  255
 
-/* Offsets within a directory record (ECMA-119 9.1). */
-#define ISO_DR_LENGTH       0
-#define ISO_DR_XAR_LENGTH   1
-#define ISO_DR_EXTENT_LE    2
-#define ISO_DR_DATA_LEN_LE 10
-#define ISO_DR_FILE_FLAGS  25
-#define ISO_DR_NAME_LEN    32
-#define ISO_DR_NAME        33
-
 #define ISO_FLAG_HIDDEN      0x01
-#define ISO_FLAG_DIRECTORY   0x02
 #define ISO_FLAG_ASSOCIATED  0x04
 /* Not the file's last record: the next one carries on its data. */
 #define ISO_FLAG_MULTI       0x80
@@ -454,12 +304,6 @@ static laser_status_t udf_mount(laser_fs_t *fs)
 
 /* Directory sectors read at once. */
 #define ISO_DIR_CHUNK 32
-
-static uint32_t iso_le32(const uint8_t *p)
-{
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
 
 /* Read @p count blocks from @p lba, whole: the status of the failure
  * otherwise, a short read being one. */
@@ -475,29 +319,9 @@ static laser_status_t iso_read(int token, uint32_t lba, uint32_t count,
             return LASER_ERR_IO;
         lba += (uint32_t)got;
         count -= (uint32_t)got;
-        buf += (size_t)got * FS_BLOCK_BYTES;
+        buf += (size_t)got * LASER_FS_BLOCK_BYTES;
     }
     return LASER_OK;
-}
-
-static char *utf8_append(char *o, uint32_t cp)
-{
-    if (cp < 0x80)
-        *o++ = (char)cp;
-    else if (cp < 0x800) {
-        *o++ = (char)(0xC0 | (cp >> 6));
-        *o++ = (char)(0x80 | (cp & 0x3F));
-    } else if (cp < 0x10000) {
-        *o++ = (char)(0xE0 | (cp >> 12));
-        *o++ = (char)(0x80 | ((cp >> 6) & 0x3F));
-        *o++ = (char)(0x80 | (cp & 0x3F));
-    } else {
-        *o++ = (char)(0xF0 | (cp >> 18));
-        *o++ = (char)(0x80 | ((cp >> 12) & 0x3F));
-        *o++ = (char)(0x80 | ((cp >> 6) & 0x3F));
-        *o++ = (char)(0x80 | (cp & 0x3F));
-    }
-    return o;
 }
 
 /* A directory record's name as UTF-8, allocated; NULL on no memory.
@@ -525,7 +349,7 @@ static char *iso_name(const uint8_t *p, unsigned len, bool joliet)
             if (u >= 0xD800 && u <= 0xDBFF && i + 3 < len) {
                 uint32_t lo = ((uint32_t)p[i + 2] << 8) | p[i + 3];
                 if (lo >= 0xDC00 && lo <= 0xDFFF) {
-                    o = utf8_append(o, 0x10000 + ((u - 0xD800) << 10) +
+                    o = utf8_put(o, 0x10000 + ((u - 0xD800) << 10) +
                                        (lo - 0xDC00));
                     i += 2;
                     continue;
@@ -533,7 +357,7 @@ static char *iso_name(const uint8_t *p, unsigned len, bool joliet)
             }
             if ((u >= 0xD800 && u <= 0xDFFF) || u < 0x20)
                 u = 0xFFFD;
-            o = utf8_append(o, u);
+            o = utf8_put(o, u);
         }
     } else {
         for (unsigned i = 0; i < len; i++)
@@ -582,7 +406,8 @@ static bool iso_entry_add_extent(iso_entry_t *e, uint32_t lba, uint32_t len)
         e->capacity = cap;
     }
     e->extents[e->count].lba = lba;
-    e->extents[e->count].blocks = (len + FS_BLOCK_BYTES - 1) / FS_BLOCK_BYTES;
+    e->extents[e->count].blocks = (len + LASER_FS_BLOCK_BYTES - 1) /
+                                  LASER_FS_BLOCK_BYTES;
     e->count++;
     e->size += len;
     return true;
@@ -599,14 +424,14 @@ static laser_status_t iso_walk(const laser_fs_t *fs, uint32_t lba,
 {
     const bool joliet = fs->type == LASER_FS_JOLIET;
 
-    uint32_t sectors = (len + FS_BLOCK_BYTES - 1) / FS_BLOCK_BYTES;
+    uint32_t sectors = (len + LASER_FS_BLOCK_BYTES - 1) / LASER_FS_BLOCK_BYTES;
     if (sectors > ISO_MAX_DIR_SECTORS) {
         LOGW("token=%d: a directory of %u sectors at LBA %u, read as %u",
              fs->token, sectors, lba, ISO_MAX_DIR_SECTORS);
         sectors = ISO_MAX_DIR_SECTORS;
     }
 
-    uint8_t *buf = malloc((size_t)ISO_DIR_CHUNK * FS_BLOCK_BYTES);
+    uint8_t *buf = malloc((size_t)ISO_DIR_CHUNK * LASER_FS_BLOCK_BYTES);
     if (buf == NULL)
         return LASER_ERR_IO;
 
@@ -622,17 +447,18 @@ static laser_status_t iso_walk(const laser_fs_t *fs, uint32_t lba,
             break;
 
         for (uint32_t c = 0; c < chunk && !stop; c++) {
-            const uint8_t *sector = buf + (size_t)c * FS_BLOCK_BYTES;
+            const uint8_t *sector = buf + (size_t)c * LASER_FS_BLOCK_BYTES;
             unsigned off = 0;
 
-            while (off < FS_BLOCK_BYTES) {
+            while (off < LASER_FS_BLOCK_BYTES) {
                 unsigned rec_len = sector[off + ISO_DR_LENGTH];
 
                 /* Records never straddle sectors: zero is the padding after
                  * a sector's last one. */
                 if (rec_len == 0)
                     break;
-                if (rec_len < ISO_DR_NAME || off + rec_len > FS_BLOCK_BYTES)
+                if (rec_len < ISO_DR_NAME ||
+                    off + rec_len > LASER_FS_BLOCK_BYTES)
                     break;
 
                 const uint8_t *r = sector + off;
@@ -852,14 +678,14 @@ static bool iso_vd_is_joliet(const uint8_t *vd)
  * there is none, a terminal status if the disc went. */
 static laser_status_t iso_mount_at(laser_fs_t *fs, uint32_t base)
 {
-    uint8_t vd[FS_BLOCK_BYTES];
+    uint8_t vd[LASER_FS_BLOCK_BYTES];
     bool have_primary = false, have_joliet = false;
     uint32_t p_lba = 0, p_len = 0, j_lba = 0, j_len = 0;
 
     for (uint32_t i = 0; i < ISO_VD_MAX; i++) {
         laser_status_t st = iso_read(fs->token, base + ISO_VD_FIRST + i, 1, vd);
         if (st != LASER_OK) {
-            if (fs_status_is_terminal(st))
+            if (laser_status_is_terminal(st))
                 return st;
             break;      /* a disc ending after its descriptors */
         }
@@ -965,12 +791,7 @@ void laser_fs_close(laser_fs_t *fs)
 {
     if (fs == NULL)
         return;
-    if (fs->udf != NULL)
-        udfread_close(fs->udf);
-    if (fs->udf_in != NULL) {
-        free(fs->udf_in->window);
-        free(fs->udf_in);
-    }
+    laser_udf_close(&fs->udf_in, fs->udf);
     free(fs);
 }
 

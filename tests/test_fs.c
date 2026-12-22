@@ -1,4 +1,4 @@
-/* fs.c, whole, against discs that are image files: laser_read_blocks() and
+/* fs.c, with udf_input.c, against discs that are image files: laser_read_blocks() and
  * laser_read_blocks_ahead() read the image, and laser_first_data_lba() and
  * laser_last_session_lba() - disc.c's, which test_identify covers - say
  * where a CD's first data track and a multisession disc's last session
@@ -14,6 +14,7 @@
 #include <stdio.h>
 
 #include "../src/fs.c"
+#include "../src/udf_input.c"
 
 #include "check.h"
 
@@ -90,6 +91,11 @@ struct udfread_block_input *block_input_new(void);
 struct udfread_block_input *block_input_new(void)
 {
     return NULL;
+}
+
+int64_t laser_monotonic_ms_now(void)
+{
+    return 0;
 }
 
 /* ---- the cases ---- */

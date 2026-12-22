@@ -319,8 +319,7 @@ static int unit_ready_after_reset_locked(laser_entry_t *entry,
     int rc = laser_test_unit_ready_locked(entry, sense_key, asc, ascq);
     if (rc != 0 && rc != BOT_FAIL_NO_DEVICE &&
         *sense_key == SCSI_SENSE_KEY_UNIT_ATTENTION &&
-        !(*asc == SCSI_ASC_MEDIUM_MAY_HAVE_CHANGED &&
-          *ascq == SCSI_ASCQ_MEDIUM_MAY_HAVE_CHANGED)) {
+        !laser_sense_medium_changed(*asc, *ascq)) {
         rc = laser_test_unit_ready_locked(entry, sense_key, asc, ascq);
     }
     entry->probe_timeouts = 0;
@@ -778,8 +777,7 @@ static laser_status_t scsi_cdb(int token, const uint8_t *cdb, int cdb_len,
                      * held against the sectors. */
                     resets_in_a_row = 0;
                 } else if (state == MEDIUM_SENSE_OTHER &&
-                           !(asc == SCSI_ASC_MEDIUM_MAY_HAVE_CHANGED &&
-                             ascq == SCSI_ASCQ_MEDIUM_MAY_HAVE_CHANGED) &&
+                           !laser_sense_medium_changed(asc, ascq) &&
                            resets_in_a_row >= max_resets) {
                     LOGW("token=%d: cdb 0x%02x%s - the drive did not answer "
                          "%d times in a row (sense %02x/%02x/%02x), giving "
@@ -892,8 +890,7 @@ static laser_status_t scsi_cdb(int token, const uint8_t *cdb, int cdb_len,
             result = LASER_ERR_MEDIA_GONE;
             break;
         }
-        if (asc == SCSI_ASC_MEDIUM_MAY_HAVE_CHANGED &&
-            ascq == SCSI_ASCQ_MEDIUM_MAY_HAVE_CHANGED) {
+        if (laser_sense_medium_changed(asc, ascq)) {
             /* Right after the drive said it was becoming ready - to this
              * command, or to a spin-up wait that gave up - this is the NOT
              * READY TO READY change that ends a spin-up, not a disc swap.

@@ -19,7 +19,7 @@
 #                      Bulk-Only device
 #   test_read        - read.c against a command layer failing chosen blocks
 #   test_registry    - registry.c, operations in flight against teardowns
-#   test_udf_window  - the read window disc.c gives libudfread
+#   test_udf_window  - the read window udf_input.c gives libudfread
 #   test_identify    - disc.c, through the vendored libudfread, identifying
 #                      the disc images of tests/images: see make_images.py
 #                      there, which wrote them and says what each holds.

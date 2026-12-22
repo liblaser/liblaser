@@ -400,8 +400,7 @@ static laser_status_t media_events(laser_entry_t *entry,
             break;
         /* The UNIT ATTENTION of a changed medium, consumed here: said to
          * the other consumers, whatever event follows. */
-        if (asc == SCSI_ASC_MEDIUM_MAY_HAVE_CHANGED &&
-            ascq == SCSI_ASCQ_MEDIUM_MAY_HAVE_CHANGED) {
+        if (laser_sense_medium_changed(asc, ascq)) {
             if (entry->tray_locked)
                 LOGI("token=%d: medium may have changed, tray locked - the "
                      "drive waking, the same disc", entry->token);
@@ -491,8 +490,7 @@ static laser_status_t media_from_unit_ready(laser_entry_t *entry,
         break;
     }
     if (sense_key == SCSI_SENSE_KEY_UNIT_ATTENTION &&
-        asc == SCSI_ASC_MEDIUM_MAY_HAVE_CHANGED &&
-        ascq == SCSI_ASCQ_MEDIUM_MAY_HAVE_CHANGED) {
+        laser_sense_medium_changed(asc, ascq)) {
         out->event = LASER_MEDIA_NEW;
         return LASER_OK;
     }
@@ -611,8 +609,7 @@ static int unit_ready_entry(laser_entry_t *entry, int token)
             sense_key != SCSI_SENSE_KEY_UNIT_ATTENTION)
             break;
         /* With the tray locked, the same disc: see tray_locked. */
-        if (asc == SCSI_ASC_MEDIUM_MAY_HAVE_CHANGED &&
-            ascq == SCSI_ASCQ_MEDIUM_MAY_HAVE_CHANGED && !entry->tray_locked)
+        if (laser_sense_medium_changed(asc, ascq) && !entry->tray_locked)
             laser_disc_changed_locked(entry);
     }
 
