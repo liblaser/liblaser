@@ -128,8 +128,8 @@ typedef struct {
  *
  * The caller must hold a claim on @p token (laser_acquire()), so that no
  * release tears the device down between two reads. Without one, and for a
- * drive that never became ready (laser_token_not_ready()), the answer is
- * LASER_DISC_UNKNOWN without contacting the drive.
+ * drive that never became ready, the answer is LASER_DISC_UNKNOWN without
+ * contacting the drive.
  *
  * A drive that is not ready - a disc swapped since the token was registered,
  * still loading - is first waited for, as laser_acquire() does, for up to
@@ -171,9 +171,10 @@ typedef struct {
  *
  * The ISO9660 walk looks for the Primary Volume Descriptor at sector 16 of the
  * first data track, taken from the TOC; the extents it holds are absolute, as
- * multi-session mastering writes them. A filesystem in a later session is
- * not found - locating that session needs READ TOC format 01h - so such a
- * disc yields LASER_DISC_UNKNOWN rather than a wrong answer.
+ * multi-session mastering writes them. Later sessions are not looked at here:
+ * a Video CD in one of them is not recognised as such, and the disc is
+ * LASER_DISC_DATA when its first session holds a filesystem. laser_fs_open()
+ * mounts the last session's.
  *
  * THREADING: safe to call concurrently on different tokens. On one token each
  * command is serialized like any other, but the sequence is not atomic: a
@@ -182,20 +183,9 @@ typedef struct {
  * consumer of the token then never sees: laser_media_generation() is how it
  * learns of it.
  *
- * A Blu-ray's title comes in English when the disc has it, otherwise in the
- * first language listed: laser_disc_identify_lang() with no preference.
- *
- * @param token the registry token (the fd, see laser.h)
- * @param out   filled on every path; must not be NULL
- */
-void laser_disc_identify(int token, laser_disc_t *out);
-
-/**
- * laser_disc_identify(), with a preferred language for a Blu-ray's title.
- *
- * A Blu-ray carries one metadata file per language, named by an ISO 639-2
- * code. The first of @p langs present is used, then "eng", then the first
- * file listed. ISO 639-2 has two forms for some languages (fra and fre), and
+ * A BLU-RAY'S TITLE: the disc carries one metadata file per language, named
+ * by an ISO 639-2 code. The first of @p langs present is used, then "eng",
+ * then the first file listed. ISO 639-2 has two forms for some languages (fra and fre), and
  * authors use either, so a caller converting from another form should pass
  * both.
  *

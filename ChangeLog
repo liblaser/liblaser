@@ -1,3 +1,7 @@
+XXXX-XX-XX: version 0.5.0
+    - Fix unreadable blocks counted twice
+    - Remove laser_disc_identify(), laser_token_not_ready() and laser_fs_type()
+
 2026-12-18: version 0.4.2
     - Add laser_wake() to start the disc before a resume
     - Improve waiting for a drive waiking up (one more time)

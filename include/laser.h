@@ -326,7 +326,7 @@ typedef int (*laser_abort_cb_t)(void *opaque);
  *
  * So do the two waits for a drive to spin up and load its medium, thirty
  * seconds at most each: the one of laser_acquire() setting a device up,
- * which then registers nothing, and the one of laser_disc_identify() on a
+ * which then registers nothing, and the one of laser_disc_identify_lang() on a
  * drive found not ready, which then answers LASER_DISC_UNKNOWN. Set the
  * check BEFORE laser_acquire() for it to cover the first.
  *
@@ -343,27 +343,6 @@ typedef int (*laser_abort_cb_t)(void *opaque);
  * cheap, and must not call into this library.
  */
 void laser_set_abort_cb(laser_abort_cb_t cb, void *opaque);
-
-/**
- * Whether the drive behind @p token ended its readiness wait without ever
- * answering ready.
- *
- * laser_acquire() waits for the medium - up to 30 s on a drive loading a disc,
- * 15 s otherwise - and laser_disc_identify() waits again for a drive found not
- * ready, unless it answers nothing at all: then laser_unit_ready() says when
- * it is worth identifying again. A drive that never settled in that time
- * answers every later command the same way, each paying its own retry budget to
- * say so; this says it in one lookup and no command.
- * laser_disc_identify() checks it for that reason.
- *
- * ADVISORY: registration succeeds either way and nothing is refused because
- * of it. A drive that never reported ready may still read.
- *
- * @param token the registry token (the fd)
- * @return 1 if the token is registered and its drive never became ready,
- *         0 otherwise - including for a token that is not registered.
- */
-int laser_token_not_ready(int token);
 
 /* ============================================================================
  * Low-level: one raw SCSI CDB, one BOT transaction
@@ -854,9 +833,10 @@ laser_status_t laser_media_poll(int token, laser_media_status_t *out);
 /**
  * Whether the drive answers ready now: one TEST UNIT READY, no wait.
  *
- * For a drive whose readiness wait ended without it (laser_token_not_ready())
- * - one spinning up behind a bridge that answers nothing meanwhile, which
- * the wait gives up on at its first silence. Its media poll answers again before it is ready,
+ * For a drive whose readiness wait ended without it, which
+ * laser_disc_identify_lang() reports as LASER_DISC_STATE_NOT_READY - one
+ * spinning up behind a bridge that answers nothing meanwhile, which the wait
+ * gives up on at its first silence. Its media poll answers again before it is ready,
  * and a drive with media events may report no new medium once it is: its
  * event was lost while it said nothing. This says when to identify the disc
  * again; ready, the drive is no longer "not ready" either, and the tray
@@ -884,7 +864,7 @@ int laser_unit_ready(int token);
  * START STOP UNIT, answered once the disc spins: seconds on a drive that
  * went to sleep, at once on one whose disc spins. The next read does not
  * start the disc again. Nothing is sent to a drive whose last readiness
- * wait did not see it ready (laser_token_not_ready()).
+ * wait did not see it ready.
  *
  * @param token the registry token; a claim must be held.
  * @return 1 if the disc was started, 0 if there was no need, or
@@ -899,7 +879,7 @@ int laser_wake(int token);
  *
  * A change of medium is reported by the drive ONCE, to whichever command
  * meets it: a read answered LASER_ERR_MEDIA_GONE, a media poll, the readiness
- * wait of laser_disc_identify(). The other consumers of the token see
+ * wait of laser_disc_identify_lang(). The other consumers of the token see
  * nothing: their next read succeeds, on another disc. This count is how they
  * learn it - take it once the medium is known, when a stream is opened, and
  * compare it before trusting what was learnt of that medium: its size, its

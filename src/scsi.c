@@ -432,7 +432,6 @@ typedef struct {
      * drive spinning up, or one to be started. */
     int max_attempts;
     /* See laser_scsi_cdb_read(). */
-    int max_medium_errors;
     int max_resets;
     /* The data phase's time, in milliseconds; 0 for the usual. */
     unsigned data_timeout_ms;
@@ -449,8 +448,7 @@ laser_status_t laser_scsi_cdb(int token,
                               int data_in, int *actual_len)
 {
     return laser_scsi_cdb_read(token, cdb, cdb_len, data, data_len, data_in,
-                               actual_len, LASER_READ_MAX_MEDIUM_ERRORS,
-                               LASER_READ_MAX_RESETS, NULL);
+                               actual_len, LASER_READ_MAX_RESETS, NULL);
 }
 
 laser_status_t laser_scsi_cdb_once(int token,
@@ -461,7 +459,6 @@ laser_status_t laser_scsi_cdb_once(int token,
 {
     const cdb_limits_t limits = {
         .max_attempts = 1,
-        .max_medium_errors = LASER_READ_MAX_MEDIUM_ERRORS,
         .max_resets = LASER_READ_MAX_RESETS,
         .data_timeout_ms = timeout_ms,
     };
@@ -474,12 +471,10 @@ laser_status_t laser_scsi_cdb_read(int token,
                                    const uint8_t *cdb, int cdb_len,
                                    uint8_t *data, int data_len,
                                    int data_in, int *actual_len,
-                                   int max_medium_errors, int max_resets,
-                                   laser_failure_t *why)
+                                   int max_resets, laser_failure_t *why)
 {
     const cdb_limits_t limits = {
         .max_attempts = LASER_MAX_RETRIES,
-        .max_medium_errors = max_medium_errors,
         .max_resets = max_resets,
         .data_timeout_ms = 0,
     };
@@ -493,14 +488,12 @@ static laser_status_t scsi_cdb(int token, const uint8_t *cdb, int cdb_len,
                                laser_failure_t *why)
 {
     const int max_attempts = limits->max_attempts;
-    const int max_medium_errors = limits->max_medium_errors;
     const int max_resets = limits->max_resets;
 
     if (why != NULL) {
         why->cause = LASER_FAILURE_OTHER;
         why->sense_key = 0xff;
         why->asc = 0;
-        why->ascq = 0;
         why->received = 0;
     }
 
@@ -612,7 +605,6 @@ static laser_status_t scsi_cdb(int token, const uint8_t *cdb, int cdb_len,
     const int is_read = describe_read(cdb, cdb_len, where, sizeof(where),
                                       &read_lba, &read_count);
     int resets_in_a_row = 0;
-    int medium_errors = 0;
     /* A read made ahead (see below): given up on when the reader jumps
      * elsewhere, which is routine and not logged. */
     const int ahead = is_read && max_resets < LASER_READ_MAX_RESETS;
@@ -988,18 +980,17 @@ static laser_status_t scsi_cdb(int token, const uint8_t *cdb, int cdb_len,
             break;
         }
 
-        /* An unreadable sector: see LASER_READ_MAX_MEDIUM_ERRORS. The same
-         * budget for a HARDWARE ERROR, which the drive answers after trying
+        /* An unreadable sector: not tried again, see
+         * SCSI_SENSE_KEY_MEDIUM_ERROR. Nor is a HARDWARE ERROR, which the drive answers after trying
          * as hard - but only a medium error is the disc's, for the caller
          * to hold against the blocks, and a TIMEOUT ON LOGICAL UNIT, which
          * a BD drive answered on a protected DVD's unreadable sectors where
          * another drive answered a medium error. */
         if (is_read && (sense_key == SCSI_SENSE_KEY_MEDIUM_ERROR ||
-                        sense_key == SCSI_SENSE_KEY_HARDWARE_ERROR) &&
-            ++medium_errors >= max_medium_errors) {
-            LOGW("token=%d: cdb 0x%02x%s unreadable %d times "
+                        sense_key == SCSI_SENSE_KEY_HARDWARE_ERROR)) {
+            LOGW("token=%d: cdb 0x%02x%s unreadable "
                  "(sense %02x/%02x/%02x), giving up on this read",
-                 token, cdb[0], where, medium_errors, sense_key, asc, ascq);
+                 token, cdb[0], where, sense_key, asc, ascq);
             reason_logged = 1;
             result = LASER_ERR_IO;
             if (why != NULL &&
@@ -1137,7 +1128,6 @@ static laser_status_t scsi_cdb(int token, const uint8_t *cdb, int cdb_len,
     if (why != NULL) {
         why->sense_key = last_sense_key;
         why->asc = last_asc;
-        why->ascq = last_ascq;
         if (result == LASER_ERR_IO)
             why->received = received;
     }

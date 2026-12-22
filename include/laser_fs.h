@@ -21,7 +21,7 @@
  * Inc., 51 Franklin Street, Fifth Floor, Boston MA 02110-1301, USA.
  *****************************************************************************
  * The file system of the disc in a registered laser device - what
- * laser_disc_identify() calls LASER_DISC_DATA: its folders, one at a time,
+ * laser_disc_identify_lang() calls LASER_DISC_DATA: its folders, one at a time,
  * and where each file lies on the disc.
  *
  * Nothing is read but what is asked for: mounting reads the volume
@@ -44,8 +44,8 @@
  *      Rock Ridge names are not read; a disc carrying them almost always
  *      carries Joliet too.
  *
- * The ISO 9660 volume is looked for at sector 16 of the first data track: a
- * filesystem in a later session of a multisession disc is not found.
+ * The ISO 9660 volume is looked for in the last session of a multisession
+ * disc, whose tree is the whole disc's, then at the first data track.
  *
  * PATHS are absolute, UTF-8, "/" separated: "/" for the root, then the names
  * laser_fs_list() gives, as given - "/Vidéos/Été 2024/plage.mp4". Matched
@@ -69,13 +69,6 @@ extern "C" {
 /** One mounted file system, opaque. */
 typedef struct laser_fs laser_fs_t;
 
-/** Which file system laser_fs_open() mounted. */
-typedef enum {
-    LASER_FS_UDF = 1,
-    LASER_FS_JOLIET,
-    LASER_FS_ISO9660,
-} laser_fs_type_t;
-
 /**
  * Mount the file system of the disc in the device registered under @p token.
  *
@@ -98,9 +91,6 @@ laser_status_t laser_fs_open(int token, laser_fs_t **fs);
 
 /** Unmount. NULL is accepted, and ignored. */
 void laser_fs_close(laser_fs_t *fs);
-
-/** Which file system @p fs is. */
-laser_fs_type_t laser_fs_type(const laser_fs_t *fs);
 
 /** One entry of a folder. */
 typedef struct {

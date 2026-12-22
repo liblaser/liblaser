@@ -47,17 +47,6 @@
 #include "laser.h"
 #include "laser_internal.h"
 
-/* Clock of the CSS condition variable. CLOCK_MONOTONIC, so that a clock step
- * cannot stretch or shorten laser_css_session_begin()'s deadline - except
- * below Android API 21, where pthread_condattr_setclock() does not exist and
- * the default CLOCK_REALTIME has to do. The condvar's creation and
- * css_deadline() must agree on the clock, hence one macro for both. */
-#if !defined(__ANDROID_API__) || __ANDROID_API__ >= 21
-# define LASER_CSS_CLOCK CLOCK_MONOTONIC
-#else
-# define LASER_CSS_CLOCK CLOCK_REALTIME
-#endif
-
 /* ---------------------------------------------------------------------------
  * Logging: the sink behind the LOGI/LOGW/LOGE macros of laser_internal.h.
  * ------------------------------------------------------------------------- */
@@ -225,17 +214,6 @@ int laser_wait_state(int token)
     return state;
 }
 
-int laser_token_not_ready(int token)
-{
-    /* 0 for a token that is not registered, as laser.h says: nothing is
-     * known of a drive nobody set up. */
-    laser_entry_t *entry = laser_pin(token);
-    const int not_ready = entry != NULL &&
-                          entry->wait_state != LASER_WAIT_READY;
-    laser_unpin(entry);
-    return not_ready;
-}
-
 unsigned laser_media_generation(int token)
 {
     laser_entry_t *entry = laser_pin(token);
@@ -260,8 +238,8 @@ int laser_is_cancelled(const laser_entry_t *entry)
     return entry->cancelled;
 }
 
-/** Reserves and zeroes a free slot for @p fd, or returns NULL if the fd is
- * already registered or the table is full. The slot stays unpublished
+/** Reserves and zeroes a free slot for @p fd, which the caller has found not
+ * registered, or returns NULL if the table is full. The slot stays unpublished
  * (in_use == 0) until laser_register() has filled it in.
  *
  * Caller MUST hold g_registry_lock. */
@@ -270,13 +248,6 @@ static laser_entry_t *reserve_slot(int fd)
     laser_entry_t *slot = NULL;
 
     pthread_mutex_lock(&g_table_lock);
-
-    for (int i = 0; i < LASER_MAX_DEVICES; i++) {
-        if (g_entries[i].in_use && g_entries[i].token == fd) {
-            pthread_mutex_unlock(&g_table_lock);
-            return NULL;
-        }
-    }
 
     for (int i = 0; i < LASER_MAX_DEVICES; i++) {
         if (!g_entries[i].in_use) {
@@ -354,7 +325,7 @@ static laser_entry_t *laser_register(int fd, laser_status_t *why)
 
     laser_entry_t *entry = reserve_slot(fd);
     if (entry == NULL) {
-        LOGW("register(fd=%d): already registered, or table full", fd);
+        LOGW("register(fd=%d): table full", fd);
         return NULL;
     }
 
@@ -385,24 +356,20 @@ static laser_entry_t *laser_register(int fd, laser_status_t *why)
         LOGE("register(fd=%d): pthread_mutex_init(css_mtx) failed", fd);
         goto err_learnt_mutex;
     }
-    /* On LASER_CSS_CLOCK. Without pthread_condattr_setclock(), the default
-     * clock is already CLOCK_REALTIME. */
-#if LASER_CSS_CLOCK != CLOCK_REALTIME
+    /* On CLOCK_MONOTONIC, as css_deadline(): a clock step must not stretch or
+     * shorten laser_css_session_begin()'s wait. */
     pthread_condattr_t css_cv_attr;
     if (pthread_condattr_init(&css_cv_attr) != 0) {
         LOGE("register(fd=%d): pthread_condattr_init failed", fd);
         goto err_css_mutex;
     }
-    if (pthread_condattr_setclock(&css_cv_attr, LASER_CSS_CLOCK) != 0) {
+    if (pthread_condattr_setclock(&css_cv_attr, CLOCK_MONOTONIC) != 0) {
         LOGE("register(fd=%d): pthread_condattr_setclock failed", fd);
         pthread_condattr_destroy(&css_cv_attr);
         goto err_css_mutex;
     }
     int cv_ret = pthread_cond_init(&entry->css_cv, &css_cv_attr);
     pthread_condattr_destroy(&css_cv_attr);
-#else
-    int cv_ret = pthread_cond_init(&entry->css_cv, NULL);
-#endif
     if (cv_ret != 0) {
         LOGE("register(fd=%d): pthread_cond_init(css_cv) failed", fd);
         goto err_css_mutex;
@@ -675,10 +642,10 @@ int laser_css_session_is_open(laser_entry_t *entry)
     return open;
 }
 
-/** Absolute deadline on LASER_CSS_CLOCK, the clock css_cv was created on. */
+/** Absolute deadline on CLOCK_MONOTONIC, the clock css_cv was created on. */
 static void css_deadline(struct timespec *ts, long ms)
 {
-    clock_gettime(LASER_CSS_CLOCK, ts);
+    clock_gettime(CLOCK_MONOTONIC, ts);
     ts->tv_sec  += ms / 1000;
     ts->tv_nsec += (ms % 1000) * 1000000L;
     if (ts->tv_nsec >= 1000000000L) {

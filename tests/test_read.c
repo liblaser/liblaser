@@ -98,14 +98,13 @@ int laser_status_is_positional(int status)
 
 laser_status_t laser_scsi_cdb_read(int token, const uint8_t *cdb, int cdb_len,
                                    uint8_t *data, int data_len, int data_in,
-                                   int *actual_len, int max_medium_errors,
-                                   int max_resets, laser_failure_t *why)
+                                   int *actual_len, int max_resets,
+                                   laser_failure_t *why)
 {
     (void) token;
     (void) cdb_len;
     (void) data;
     (void) data_in;
-    (void) max_medium_errors;
     (void) max_resets;
 
     commands++;
@@ -116,7 +115,7 @@ laser_status_t laser_scsi_cdb_read(int token, const uint8_t *cdb, int cdb_len,
         why = &ignored;
     why->cause = LASER_FAILURE_OTHER;
     why->sense_key = 0xff;
-    why->asc = why->ascq = 0;
+    why->asc = 0;
     why->received = 0;
 
     if (bridge_limit != 0 && data_len > bridge_limit)
@@ -412,10 +411,23 @@ static void disc_change_forgets_everything(void)
 
     CHECK(laser_unreadable_total(1) == 4);
     const unsigned generation = entry.media_generation;
-    laser_forget_disc(&entry, 1);
+    laser_forget_disc(&entry);
     CHECK(recorded_ranges() == 0);
     CHECK(laser_unreadable_total(1) == 0);
     CHECK(entry.media_generation == generation + 1);
+
+    check_case("a range joining two known ones: one range, no block counted "
+               "twice");
+    remember_unreadable(&entry, 1, 1000, 100);
+    remember_unreadable(&entry, 1, 1200, 100);
+    CHECK(recorded_ranges() == 2);
+    remember_unreadable(&entry, 1, 1100, 256);
+    CHECK(recorded_ranges() == 1);
+    CHECK(laser_unreadable_total(1) == 356);
+    CHECK(laser_unreadable_blocks(1, 1000, 1000) == 356);
+    remember_unreadable(&entry, 1, 1100, 50);
+    CHECK(laser_unreadable_total(1) == 356);
+    laser_forget_disc(&entry);
 }
 
 static void transfer_size_is_lowered_on_a_repeated_failure(void)

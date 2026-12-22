@@ -232,10 +232,9 @@ void laser_disc_changed_locked(laser_entry_t *e)
     e->media_generation++;
 }
 
-void laser_forget_disc(laser_entry_t *e, int token)
+void laser_forget_disc(laser_entry_t *e)
 {
     (void) e;
-    (void) token;
 }
 
 /* ready.c's: the unlock is counted, not sent. */
@@ -286,7 +285,7 @@ static laser_status_t read_block_at(laser_failure_t *why, int max_resets, uint32
                               (uint8_t)(lba >> 8), (uint8_t)lba, 0, 0, 1, 0 };
     int actual = 0;
     return laser_scsi_cdb_read(1, cdb, sizeof(cdb), block, sizeof(block), 1,
-                               &actual, 2, max_resets, why);
+                               &actual, max_resets, why);
 }
 
 static laser_status_t read_block(laser_failure_t *why, int max_resets)
@@ -535,24 +534,24 @@ static void sense(void)
     CHECK(sent[OP_READ_10] == 1);
     CHECK(why.cause == LASER_FAILURE_OTHER);
 
-    begin("HARDWARE ERROR: read again once, and not the disc's fault",
+    begin("HARDWARE ERROR: given up at once, and not the disc's fault",
           reads_fail);
     sense_key = 4, sense_asc = 9, sense_ascq = 0;
     CHECK(read_block(&why, 2) == LASER_ERR_IO);
-    CHECK(sent[OP_READ_10] == 2);
+    CHECK(sent[OP_READ_10] == 1);
     CHECK(why.cause != LASER_FAILURE_MEDIUM);
 
-    begin("HARDWARE ERROR, timeout on logical unit: read again once, and "
+    begin("HARDWARE ERROR, timeout on logical unit: given up at once, and "
           "the disc's fault", reads_fail);
     sense_key = 4, sense_asc = 0x3e, sense_ascq = 2;
     CHECK(read_block(&why, 2) == LASER_ERR_IO);
-    CHECK(sent[OP_READ_10] == 2);
+    CHECK(sent[OP_READ_10] == 1);
     CHECK(why.cause == LASER_FAILURE_MEDIUM);
 
-    begin("MEDIUM ERROR: read again once, and the disc's fault", reads_fail);
+    begin("MEDIUM ERROR: given up at once, and the disc's fault", reads_fail);
     sense_key = 3, sense_asc = 0x11, sense_ascq = 5;
     CHECK(read_block(&why, 2) == LASER_ERR_IO);
-    CHECK(sent[OP_READ_10] == 2);
+    CHECK(sent[OP_READ_10] == 1);
     CHECK(why.cause == LASER_FAILURE_MEDIUM);
 }
 

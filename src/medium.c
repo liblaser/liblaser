@@ -548,7 +548,7 @@ static laser_status_t media_poll_entry(laser_entry_t *entry, int token,
      * one's, and its consumers are told (laser_media_generation()). */
     if (st == LASER_OK && (out->event == LASER_MEDIA_NEW ||
                            out->event == LASER_MEDIA_REMOVED))
-        laser_forget_disc(entry, token);
+        laser_forget_disc(entry);
 
     /* A new medium: the registration's wait answered for the one before, or
      * for an empty drive. Its "never became ready" would otherwise outlive

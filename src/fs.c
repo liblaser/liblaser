@@ -161,10 +161,16 @@ static laser_status_t fs_udf_miss(const struct fs_udf_input *in)
  * The handle
  * ============================================================================ */
 
+typedef enum {
+    LASER_FS_UDF = 1,
+    LASER_FS_JOLIET,
+    LASER_FS_ISO9660,
+} fs_type_t;
+
 struct laser_fs
 {
     int token;
-    laser_fs_type_t type;
+    fs_type_t type;
 
     /* LASER_FS_UDF. */
     udfread *udf;
@@ -174,11 +180,6 @@ struct laser_fs
     uint32_t root_lba;
     uint32_t root_len;
 };
-
-laser_fs_type_t laser_fs_type(const laser_fs_t *fs)
-{
-    return fs->type;
-}
 
 /* ============================================================================
  * The entry list
@@ -922,7 +923,7 @@ static laser_status_t iso_mount(laser_fs_t *fs)
  * Public entry points
  * ============================================================================ */
 
-static const char *fs_type_name(laser_fs_type_t type)
+static const char *fs_type_name(fs_type_t type)
 {
     switch (type) {
         case LASER_FS_UDF:     return "UDF";

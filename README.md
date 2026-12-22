@@ -270,14 +270,13 @@ only thing crossing from `bot.c` into `usb.c` is the reset.
   (`LASER_ERR_NO_KEY`). Forgetting the refused blocks once an authentication
   succeeds would close that gap. Rarely reachable in practice, since
   authentication happens during open.
-- **Video CD in a later session.** The ISO9660 walk finds the PVD at sector 16
-  of the first data track, whose start LBA comes from the table of contents
-  already fetched, at no extra command; the extents in it are absolute, as
-  multi-session mastering writes them. What is still out of reach is a filesystem living in a later
-  *session* of a multi-session disc — format 0 of `READ TOC` reports tracks,
-  not sessions, so finding the last session's first track needs format `01h`,
-  a second command. Such a disc yields "unrecognised" rather than a wrong
-  answer, which is the right failure.
+- **Video CD in a later session.** The identification finds the PVD at sector
+  16 of the first data track, from the table of contents already fetched, at no
+  extra command. A Video CD recorded in a later session is therefore not
+  recognised as one: the disc is presented as a data disc when its first
+  session holds a filesystem. A data disc's files are not concerned:
+  `laser_fs_open()` asks for the last session (`READ TOC` format `01h`) and
+  mounts its volume.
 - **Mixed-mode CD.** A disc whose track 1 is data and whose later tracks are
   audio is classified as "not audio", falls through every probe and is
   presented as a plain data disc. An Enhanced CD — audio first, data session

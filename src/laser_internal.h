@@ -415,7 +415,7 @@ typedef struct {
      * interface. Brought up to date by laser_token_settle() for such a
      * drive, and set back to LASER_WAIT_READY by laser_media_poll() on a new
      * medium, which that wait did not see.
-     * Registration succeeds either way; laser_disc_identify() reads it to
+     * Registration succeeds either way; laser_disc_identify_lang() reads it to
      * skip probes that would each spend a retry budget for nothing. Written
      * under io_lock, read without it. */
     atomic_int      wait_state;
@@ -612,7 +612,7 @@ void laser_drop_media_events(laser_entry_t *entry);
  * The wait at registration does not cover a disc swapped while the device
  * stays registered - a paused playback holding it: the new disc may still be
  * loading, and its UNIT ATTENTION is still pending, which the command layer
- * reports as LASER_ERR_MEDIA_GONE without retrying. laser_disc_identify()
+ * reports as LASER_ERR_MEDIA_GONE without retrying. laser_disc_identify_lang()
  * calls this first, at the cost of one command on a ready drive.
  *
  * Does nothing for a token not registered, cancelled, or whose device is

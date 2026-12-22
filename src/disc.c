@@ -935,30 +935,6 @@ static laser_disc_kind_t detect_iso_video(int token, uint32_t track_lba,
  * What the medium is: GET CONFIGURATION, then READ TOC on a CD
  * ============================================================================ */
 
-/** The medium's family, from the drive's current profile. */
-typedef enum {
-    /** The drive did not answer, reported no current profile, or reported
-     * one this file does not classify. */
-    MEDIUM_UNKNOWN = 0,
-    MEDIUM_CD,
-    MEDIUM_DVD,
-    MEDIUM_BD,
-} medium_t;
-
-/* The medium's family, as the drive's current profile gives it: see
- * laser_medium_family(), which asks. */
-static medium_t read_medium(int token)
-{
-    switch (laser_medium_family(token))
-    {
-        case LASER_FAMILY_CD:      return MEDIUM_CD;
-        case LASER_FAMILY_DVD:     return MEDIUM_DVD;
-        case LASER_FAMILY_BD:      return MEDIUM_BD;
-        case LASER_FAMILY_UNKNOWN: break;
-    }
-    return MEDIUM_UNKNOWN;
-}
-
 /** What READ TOC says about the first track. */
 typedef enum {
     /** READ TOC failed, or returned no usable track entry. */
@@ -1109,14 +1085,14 @@ void laser_disc_identify_lang(int token, const char *const *langs,
         return;
     }
 
-    const medium_t medium = read_medium(token);
+    const laser_family_t medium = laser_medium_family(token);
 
     /* READ TOC only where its answer means something: on a CD, or on a
      * medium the drive would not name. */
     uint32_t track_lba = 0;
     cd_toc_t toc = CD_TOC_NONE;
 
-    if (medium == MEDIUM_CD || medium == MEDIUM_UNKNOWN)
+    if (medium == LASER_FAMILY_CD || medium == LASER_FAMILY_UNKNOWN)
     {
         toc = read_cd_toc(token, &track_lba);
         LOGI("token=%d: READ TOC says %s (first data track at LBA %u)", token,
@@ -1141,7 +1117,7 @@ void laser_disc_identify_lang(int token, const char *const *langs,
      * data disc, should nothing else be recognised. */
     bool has_iso = false, has_udf = false;
 
-    if (medium == MEDIUM_CD && toc == CD_TOC_DATA)
+    if (medium == LASER_FAMILY_CD && toc == CD_TOC_DATA)
     {
         out->kind = detect_iso_video(token, track_lba, out->volume_id,
                                      &has_iso);
@@ -1157,8 +1133,8 @@ void laser_disc_identify_lang(int token, const char *const *langs,
     /* ISO9660 after UDF: for a Video CD on a medium the drive would not
      * name, and for a data DVD or BD carrying no UDF - a few old burners
      * wrote ISO9660 alone - at the start of the disc. */
-    if ((medium == MEDIUM_UNKNOWN && toc == CD_TOC_DATA) ||
-        (!has_udf && (medium == MEDIUM_DVD || medium == MEDIUM_BD)))
+    if ((medium == LASER_FAMILY_UNKNOWN && toc == CD_TOC_DATA) ||
+        (!has_udf && (medium == LASER_FAMILY_DVD || medium == LASER_FAMILY_BD)))
     {
         out->kind = detect_iso_video(token, track_lba, out->volume_id,
                                      &has_iso);
@@ -1213,14 +1189,9 @@ uint32_t laser_last_session_lba(int token)
 uint32_t laser_first_data_lba(int token)
 {
     uint32_t lba = 0;
-    const medium_t medium = read_medium(token);
+    const laser_family_t medium = laser_medium_family(token);
 
-    if (medium == MEDIUM_CD || medium == MEDIUM_UNKNOWN)
+    if (medium == LASER_FAMILY_CD || medium == LASER_FAMILY_UNKNOWN)
         read_cd_toc(token, &lba);
     return lba;
-}
-
-void laser_disc_identify(int token, laser_disc_t *out)
-{
-    laser_disc_identify_lang(token, NULL, out);
 }

@@ -136,14 +136,14 @@ static void load(const char *name)
 }
 
 /* The disc's filesystem, mounted; NULL, and a failure, if it is not. */
-static laser_fs_t *mount(laser_fs_type_t type)
+static laser_fs_t *mount(fs_type_t type)
 {
     laser_fs_t *fs = NULL;
     laser_status_t st = laser_fs_open(1, &fs);
     CHECK(st == LASER_OK);
     if (st != LASER_OK)
         return NULL;
-    CHECK(laser_fs_type(fs) == type);
+    CHECK(fs->type == type);
     return fs;
 }
 

@@ -50,11 +50,17 @@
 #define SCSI_SENSE_KEY_DATA_PROTECT     0x07
 
 /* A sector the drive could not read, its own retries and error correction
- * spent: see LASER_READ_MAX_MEDIUM_ERRORS. */
+ * spent. A read answered so is not tried again: the drive has already retried
+ * the sector itself, for seconds - fourteen a read on a drive seen, three on
+ * a JMicron bridge - and the same command again mostly repeats that work.
+ * read_chunked() narrows the failure down with smaller reads instead, tried
+ * once each: the first of them reads the start of the same sectors again,
+ * which is the second attempt a disc read poorly - failing one attempt in
+ * several - may need, and finds where the sectors that do not read start. */
 #define SCSI_SENSE_KEY_MEDIUM_ERROR     0x03
 
 /* The drive itself failing - a servo that cannot follow the track, a laser
- * that cannot focus. On a read it gets the short budget of a medium error:
+ * that cannot focus. A read is not tried again, as after a medium error:
  * the drive has tried. But it is said of scratched sectors and by an
  * underpowered drive alike, so nothing is held against the blocks. */
 #define SCSI_SENSE_KEY_HARDWARE_ERROR   0x04
@@ -62,16 +68,6 @@
 /* Nothing is recorded there: the area of a recordable disc past what was
  * written. As final as a refusal, and reported as one. */
 #define SCSI_SENSE_KEY_BLANK_CHECK      0x08
-
-/* A read the drive answered with a medium error is not tried again: the
- * drive has already retried the sector itself, for seconds - fourteen a
- * read on a drive seen, three on a JMicron bridge - and the same command
- * again mostly repeats that work. read_chunked() narrows the failure down
- * with smaller reads instead, tried once each: the first of them reads the
- * start of the same sectors again, which is the second attempt a disc
- * read poorly - failing one attempt in several - may need, and finds where
- * the sectors that do not read start. */
-#define LASER_READ_MAX_MEDIUM_ERRORS 1
 
 /* A read the drive did not answer at all, twice in a row - each time ending
  * in a Reset Recovery - is not retried further: a drive stuck on a sector,
@@ -146,8 +142,6 @@
  * OPEN, is a physical fact no command or wait changes. 3Ah/00h and 3Ah/01h
  * only say the drive has no medium state, which is also what a parked drive
  * answers about a disc in its own closed tray. */
-#define SCSI_ASCQ_MEDIUM_NOT_PRESENT      0x00
-#define SCSI_ASCQ_TRAY_CLOSED             0x01
 #define SCSI_ASCQ_TRAY_OPEN               0x02
 
 #define SCSI_ASC_MEDIUM_MAY_HAVE_CHANGED 0x28
@@ -231,10 +225,9 @@ typedef enum {
  * to one answer differently from the others. */
 typedef struct {
     laser_failure_cause_t cause;
-    /* The last sense REQUEST SENSE read, 0xff/00/00 if none was. */
+    /* The last sense REQUEST SENSE read, 0xff/00 if none was. */
     uint8_t sense_key;
     uint8_t asc;
-    uint8_t ascq;
     /* Of a read the drive stopped answering in the middle of, or failed in
      * its data phase: the bytes it had sent by then, which are in the
      * caller's buffer - the sectors before the one it stopped on. 0
@@ -242,17 +235,14 @@ typedef struct {
     int received;
 } laser_failure_t;
 
-/* laser_scsi_cdb(), giving up on a read after @p max_medium_errors attempts
- * the drive answered with a medium error - LASER_READ_MAX_MEDIUM_ERRORS -
- * and after @p max_resets attempts it did not answer at all rather than
- * LASER_READ_MAX_RESETS - 1 for a read made ahead - and saying why it
- * failed through @p why, if not NULL. */
+/* laser_scsi_cdb(), giving up on a read after @p max_resets attempts the
+ * drive did not answer at all rather than LASER_READ_MAX_RESETS - 1 for a
+ * read made ahead - and saying why it failed through @p why, if not NULL. */
 laser_status_t laser_scsi_cdb_read(int token,
                                    const uint8_t *cdb, int cdb_len,
                                    uint8_t *data, int data_len,
                                    int data_in, int *actual_len,
-                                   int max_medium_errors, int max_resets,
-                                   laser_failure_t *why);
+                                   int max_resets, laser_failure_t *why);
 
 /* One command, without the retries of laser_scsi_cdb(), and why it failed:
  * when its CSW says FAIL, the sense REQUEST SENSE reads, into @p sense_key,
@@ -331,6 +321,6 @@ int laser_gesn_media_locked(laser_entry_t *entry, gesn_media_t *out,
 void laser_disc_changed_locked(laser_entry_t *entry);
 
 /* The same, taking entry->io_lock: the caller MUST NOT hold it. */
-void laser_forget_disc(laser_entry_t *entry, int token);
+void laser_forget_disc(laser_entry_t *entry);
 
 #endif /* LASER_SCSI_INTERNAL_H */

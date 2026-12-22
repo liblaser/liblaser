@@ -228,35 +228,32 @@ static int known_bad_block(laser_entry_t *entry, uint32_t lba, int *chunk,
 static void remember_unreadable(laser_entry_t *entry, int token, uint32_t lba,
                                 int count)
 {
-    const uint64_t start = lba;
-    const uint64_t end = start + (uint64_t)count;
-    int merged = 0;
+    uint64_t start = lba;
+    uint64_t end = start + (uint64_t)count;
+    uint32_t known = 0;     /* blocks counted already */
+    int slot = -1;
 
     pthread_mutex_lock(&entry->learnt_lock);
-    for (unsigned i = 0; i < LASER_UNREADABLE_SLOTS; i++) {
+    for (int i = 0; i < LASER_UNREADABLE_SLOTS; i++) {
         const uint64_t run_start = entry->unreadable[i].lba;
         const uint64_t run_end = run_start + entry->unreadable[i].count;
-        if (entry->unreadable[i].count == 0 || start > run_end ||
-            end < run_start) {
+        if (run_end == run_start || start > run_end || end < run_start) {
             continue;
         }
-        const uint64_t new_start = start < run_start ? start : run_start;
-        const uint64_t new_end = end > run_end ? end : run_end;
-        /* Counted: the blocks the range gains, not those it already had. */
-        entry->unreadable_total += (unsigned)((new_end - new_start) -
-                                              (run_end - run_start));
-        entry->unreadable[i].lba = (uint32_t)new_start;
-        entry->unreadable[i].count = (uint32_t)(new_end - new_start);
-        merged = 1;
-        break;
+        start = start < run_start ? start : run_start;
+        end = end > run_end ? end : run_end;
+        known += entry->unreadable[i].count;
+        entry->unreadable[i].count = 0;
+        slot = i;
     }
-    if (!merged) {
-        entry->unreadable_total += (unsigned)count;
-        entry->unreadable[entry->unreadable_next].lba = lba;
-        entry->unreadable[entry->unreadable_next].count = (uint32_t)count;
+    if (slot < 0) {
+        slot = (int)entry->unreadable_next;
         entry->unreadable_next = (entry->unreadable_next + 1) %
                                  LASER_UNREADABLE_SLOTS;
     }
+    entry->unreadable[slot].lba = (uint32_t)start;
+    entry->unreadable[slot].count = (uint32_t)(end - start);
+    entry->unreadable_total += (uint32_t)(end - start) - known;
     pthread_mutex_unlock(&entry->learnt_lock);
 
     LOGW("token=%d: LBA %u x %d unreadable, not asked for again until the "
@@ -393,7 +390,7 @@ static int seek_to(int token, uint32_t away, int block_size, int cdb_len,
     laser_failure_t why;
     const laser_status_t st =
         laser_scsi_cdb_read(token, cdb, cdb_len, scratch, block_size,
-                            /* data_in = */ 1, &actual_len, 1, 1, &why);
+                            /* data_in = */ 1, &actual_len, 1, &why);
     free(scratch);
     if (read_must_end(st)) {
         return (int)st;
@@ -464,9 +461,9 @@ static int land_again(laser_entry_t *entry, int token, uint32_t lba,
 }
 
 /* The length of the range recorded unreadable that holds @p lba, or ends at
- * most LASER_STRETCH_GAP_BLOCKS blocks before it - the longest, if several
- * do; 0 if none: @p lba is then not in a damaged stretch already met. */
-static uint32_t stretch_before(laser_entry_t *entry, uint32_t lba)
+ * most @p gap blocks before it - the longest, if several do; 0 if none. */
+static uint32_t stretch_before(laser_entry_t *entry, uint32_t lba,
+                               uint32_t gap)
 {
     uint32_t longest = 0;
 
@@ -474,8 +471,7 @@ static uint32_t stretch_before(laser_entry_t *entry, uint32_t lba)
     for (unsigned i = 0; i < LASER_UNREADABLE_SLOTS; i++) {
         const uint64_t start = entry->unreadable[i].lba;
         const uint32_t count = entry->unreadable[i].count;
-        if (count == 0 || lba < start ||
-            lba > start + count + LASER_STRETCH_GAP_BLOCKS) {
+        if (count == 0 || lba < start || lba > start + count + gap) {
             continue;
         }
         if (count > longest) {
@@ -643,24 +639,6 @@ static void skip_stretch(laser_entry_t *entry, int token, uint32_t lba,
     remember_unreadable(entry, token, lba, (int)skip);
 }
 
-/* Whether a range recorded unreadable holds @p lba or ends at most
- * LASER_NEAR_BAD_BLOCKS blocks before it. */
-static int near_unreadable(laser_entry_t *entry, uint32_t lba)
-{
-    int found = 0;
-
-    pthread_mutex_lock(&entry->learnt_lock);
-    for (unsigned i = 0; i < LASER_UNREADABLE_SLOTS && !found; i++) {
-        const uint64_t start = entry->unreadable[i].lba;
-        const uint32_t count = entry->unreadable[i].count;
-        found = count != 0 && lba >= start &&
-                lba <= start + count + LASER_NEAR_BAD_BLOCKS;
-    }
-    pthread_mutex_unlock(&entry->learnt_lock);
-
-    return found;
-}
-
 /* Whether a READ(10) failing at @p lba is skipped at once rather than tried
  * again - see "a read failing in a stream is skipped" in read_chunked() -
  * and where it failed, for the log: in the middle of a stream of reads, or
@@ -677,7 +655,7 @@ static const char *skip_at_once(laser_entry_t *entry, uint32_t lba,
     if (in_stream(entry, lba)) {
         return "in the middle of a stream";
     }
-    if (near_unreadable(entry, lba)) {
+    if (stretch_before(entry, lba, LASER_NEAR_BAD_BLOCKS) != 0) {
         return "near blocks found unreadable";
     }
     return NULL;
@@ -800,10 +778,8 @@ void laser_disc_changed_locked(laser_entry_t *entry)
 }
 
 /* See scsi_internal.h. */
-void laser_forget_disc(laser_entry_t *entry, int token)
+void laser_forget_disc(laser_entry_t *entry)
 {
-    (void) token;
-
     pthread_mutex_lock(&entry->io_lock);
     laser_disc_changed_locked(entry);
     pthread_mutex_unlock(&entry->io_lock);
@@ -1012,11 +988,8 @@ int laser_refused_for_good(int token, uint32_t lba)
  * read at all is crossed in a dozen failures, or the title ended at the
  * disc's end, not frozen for hours.
  *
- *
  * @param entry      the token's entry, pinned by the caller, for the
- *                   transfer cap and the blocks known not to read; NULL for
- *                   a token not registered, which costs only those:
- *                   laser_scsi_cdb() looks the token up again and reports it
+ *                   transfer cap and the blocks known not to read
  * @param token      registry token; the caller must hold a claim on it
  * @param lba        first block to read
  * @param num_blocks how many to read; <= 0 reads nothing and succeeds
@@ -1068,10 +1041,8 @@ static int read_chunked_entry(laser_entry_t *entry, int token, uint32_t lba,
     int trial_end = 0;
     int trial_failed = 0;
 
-    /* When a medium error was first answered, 0 when none has been, and
-     * whether one has been split since: the smaller reads are tried once. */
+    /* When a medium error was first answered, 0 when none has been. */
     int64_t medium_since = 0;
-    int medium_split = 0;
 
     /* Whether the drive has landed again, once a read; and whether the chunk
      * read now is the one read again after it. */
@@ -1083,7 +1054,7 @@ static int read_chunked_entry(laser_entry_t *entry, int token, uint32_t lba,
     int unanswered_again = 0;
 
     /* A drive left alone: its disc started first. */
-    if (entry != NULL && !probe) {
+    if (!probe) {
         const int r = wake_disc(entry, token);
         if (r < 0) {
             return r;
@@ -1093,8 +1064,7 @@ static int read_chunked_entry(laser_entry_t *entry, int token, uint32_t lba,
     while (blocks_done < num_blocks) {
         /* Re-read every time round: another thread on the same drive may
          * have lowered it. */
-        int cap = entry != NULL ? entry->max_transfer_bytes
-                                : LASER_MAX_BYTES_PER_TRANSFER;
+        int cap = entry->max_transfer_bytes;
         if (split_cap > 0 && split_cap < cap) {
             cap = split_cap;
         }
@@ -1112,19 +1082,15 @@ static int read_chunked_entry(laser_entry_t *entry, int token, uint32_t lba,
 
         /* Blocks known not to read: answered without the drive. */
         const uint32_t at = lba + (uint32_t)blocks_done;
-        if (entry != NULL) {
-            const int known = known_bad_block(entry, at, &chunk, refusals);
-            if (known != 0) {
-                return blocks_done > 0 ? blocks_done : known;
-            }
+        const int known = known_bad_block(entry, at, &chunk, refusals);
+        if (known != 0) {
+            return blocks_done > 0 ? blocks_done : known;
         }
 
         /* A drive found lost in an earlier read: restarted first. */
-        if (entry != NULL) {
-            const int r = restart_if_pending(entry, token, at);
-            if (r < 0) {
-                return blocks_done > 0 ? blocks_done : r;
-            }
+        const int pending = restart_if_pending(entry, token, at);
+        if (pending < 0) {
+            return blocks_done > 0 ? blocks_done : pending;
         }
 
         uint8_t cdb[16];
@@ -1133,29 +1099,25 @@ static int read_chunked_entry(laser_entry_t *entry, int token, uint32_t lba,
 
         int actual_len = 0;
         laser_failure_t why;
-        const int64_t sent_at = entry != NULL ? laser_monotonic_ms_now() : 0;
+        const int64_t sent_at = laser_monotonic_ms_now();
         laser_status_t st = laser_scsi_cdb_read(
                 token, cdb, cdb_len,
                 buffer + (size_t)blocks_done * block_size,
                 chunk * block_size, /* data_in = */ 1, &actual_len,
-                medium_split || ahead || probe
-                ? 1 : LASER_READ_MAX_MEDIUM_ERRORS,
                 ahead || probe ? 1 : LASER_READ_MAX_RESETS,
                 &why);
 
-        if (entry != NULL) {
-            const unsigned ms = (unsigned)(laser_monotonic_ms_now() - sent_at);
-            atomic_fetch_add(&entry->reads_sent, 1);
-            atomic_fetch_add(&entry->reads_blocks, (unsigned)chunk);
-            atomic_fetch_add(&entry->reads_ms, ms);
-            if (st != LASER_OK)
-                atomic_fetch_add(&entry->reads_failed, 1);
-            if (ms > atomic_load(&entry->reads_longest_ms))
-                atomic_store(&entry->reads_longest_ms, ms);
-            pthread_mutex_lock(&entry->learnt_lock);
-            entry->last_read_ms = laser_monotonic_ms_now();
-            pthread_mutex_unlock(&entry->learnt_lock);
-        }
+        const unsigned ms = (unsigned)(laser_monotonic_ms_now() - sent_at);
+        atomic_fetch_add(&entry->reads_sent, 1);
+        atomic_fetch_add(&entry->reads_blocks, (unsigned)chunk);
+        atomic_fetch_add(&entry->reads_ms, ms);
+        if (st != LASER_OK)
+            atomic_fetch_add(&entry->reads_failed, 1);
+        if (ms > atomic_load(&entry->reads_longest_ms))
+            atomic_store(&entry->reads_longest_ms, ms);
+        pthread_mutex_lock(&entry->learnt_lock);
+        entry->last_read_ms = laser_monotonic_ms_now();
+        pthread_mutex_unlock(&entry->learnt_lock);
 
         if (st != LASER_OK) {
             if (st == LASER_ERR_REFUSED && invalid_field != NULL &&
@@ -1173,7 +1135,7 @@ static int read_chunked_entry(laser_entry_t *entry, int token, uint32_t lba,
 
             /* No CSS session in force: no block is to blame, and those
              * refused may read once libdvdcss authenticates again. */
-            if (st == LASER_ERR_NO_KEY && entry != NULL) {
+            if (st == LASER_ERR_NO_KEY) {
                 forget_refusals(entry, token,
                                 "the drive reports no CSS session in force");
             }
@@ -1189,14 +1151,13 @@ static int read_chunked_entry(laser_entry_t *entry, int token, uint32_t lba,
             const int sent = st == LASER_ERR_IO ? why.received / block_size
                                                 : 0;
 
-            if (entry == NULL || ahead) {
+            if (ahead) {
                 /* Read ahead: one attempt was the whole of it. Whoever
                  * wants these blocks reads them with the patience they are
                  * worth - unless they are skipped at once, see "a read
-                 * failing in a stream is skipped" above. And nowhere to
-                 * record without an entry. */
+                 * failing in a stream is skipped" above. */
                 const char *where = NULL;
-                if (entry != NULL && refusals && st == LASER_ERR_IO &&
+                if (refusals && st == LASER_ERR_IO &&
                     (why.cause == LASER_FAILURE_MEDIUM ||
                      why.cause == LASER_FAILURE_NO_ANSWER)) {
                     where = skip_at_once(entry, at + (uint32_t)sent,
@@ -1225,7 +1186,8 @@ static int read_chunked_entry(laser_entry_t *entry, int token, uint32_t lba,
                  * start after them. */
                 const uint32_t bad = at + (uint32_t)sent;
                 const int left = chunk - sent;
-                const uint32_t stretch = stretch_before(entry, bad);
+                const uint32_t stretch = stretch_before(entry, bad,
+                                                        LASER_STRETCH_GAP_BLOCKS);
                 const char *where = NULL;
                 if (probe) {
                     /* A probe: the blocks that failed, as they are - see
@@ -1301,7 +1263,6 @@ static int read_chunked_entry(laser_entry_t *entry, int token, uint32_t lba,
                         if (chunk > LASER_MEDIUM_NARROW_MIN_BLOCKS &&
                             now - medium_since < LASER_MEDIUM_NARROW_MAX_MS) {
                             smaller = (chunk / 2) * block_size;
-                            medium_split = 1;
                         } else {
                             remember_unreadable(entry, token, at, chunk);
                         }
@@ -1387,10 +1348,8 @@ static int read_chunked_entry(laser_entry_t *entry, int token, uint32_t lba,
             return short_total;
         }
 
-        if (entry != NULL) {
-            raise_largest_ok(entry, chunk * block_size);
-            stream_reached(entry, at + (uint32_t)chunk);
-        }
+        raise_largest_ok(entry, chunk * block_size);
+        stream_reached(entry, at + (uint32_t)chunk);
         if (land_again_retry) {
             LOGI("token=%d: LBA %u x %d read after landing again", token, at,
                  chunk);
@@ -1421,6 +1380,10 @@ static int read_chunked(int token, uint32_t lba, int num_blocks,
     }
 
     laser_entry_t *entry = laser_pin(token);
+    if (entry == NULL) {
+        LOGW("token=%d: no such token - is a claim held?", token);
+        return (int)LASER_ERR_NO_SUCH_TOKEN;
+    }
     int r = read_chunked_entry(entry, token, lba, num_blocks, block_size,
                                cdb_len, build_cdb, ctx, buffer, what,
                                refusals, invalid_field, ahead, probe);
