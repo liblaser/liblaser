@@ -1,4 +1,4 @@
-XXXX-XX-XX: version 0.5.0
+2026-12-29: version 0.5.0
     - Fix unreadable blocks counted twice
     - Remove laser_disc_identify(), laser_token_not_ready() and laser_fs_type()
     - Share the UDF and ISO 9660 code
