@@ -471,26 +471,138 @@ laser_status_t laser_scsi_cdb_read(int token,
                     &limits, why);
 }
 
-static laser_status_t scsi_cdb(int token, const uint8_t *cdb, int cdb_len,
-                               uint8_t *data, int data_len, int data_in,
-                               int *actual_len, const cdb_limits_t *limits,
-                               laser_failure_t *why)
+/* One scsi_cdb(), from its first attempt to its last: what the steps below
+ * share. */
+typedef struct {
+    /* The command, as given. */
+    laser_entry_t *entry;
+    int token;
+    const uint8_t *cdb;
+    int data_len;
+    int data_in;
+    int *actual_len;
+    int max_attempts;
+    int max_resets;
+    laser_failure_t *why;
+
+    /* Is it safe to send twice? Reads are. A command changing CSS state is
+     * not: each accepted handshake step advances the drive's state machine,
+     * and every accepted AGID request takes one of the drive's four AGIDs - a
+     * retry through a UNIT ATTENTION could exhaust them until the drive is
+     * unplugged. Recovering such a failure - invalidating the AGID and
+     * starting over - is libdvdcss's job.
+     *
+     * Not keyed on direction: three handshake steps are REPORT KEY, which is
+     * DATA-IN. And keyed on the same predicate as the session check, so that
+     * the read-only key queries libdvdcss uses to decide whether a disc is
+     * scrambled at all keep their retries. */
+    int idempotent;
+
+    /* A read, which sectors it asks for, and those appended to its messages. */
+    int is_read;
+    uint32_t read_lba;
+    uint32_t read_count;
+    char where[40];
+    /* A read made ahead: given up on when the reader jumps elsewhere, which
+     * is routine and not logged. */
+    int ahead;
+
+    /* The attempt being made, from 1. */
+    int attempt;
+    /* How it ended: laser_bot_send_locked()'s code, and the sense, 0xff for
+     * none. */
+    int rc;
+    uint8_t sense_key, asc, ascq;
+
+    /* What the command returns, LASER_ERR_IO until a step says otherwise. */
+    laser_status_t result;
+    /* A step has explained the failure: the summary at the end must not
+     * claim a budget was exhausted when the loop ended on a first refusal. */
+    int reason_logged;
+    /* Last sense seen, so that the final failure can say why. */
+    uint8_t last_sense_key, last_asc, last_ascq;
+
+    /* Attempts that failed before the CBW could be handed over - see
+     * cdb_conclude(). */
+    int cbw_never_sent;
+    /* A read's Reset Recoveries in a row, see LASER_READ_MAX_RESETS. */
+    int resets_in_a_row;
+    /* Whether an attempt of a read went unanswered, and the most bytes one
+     * had received by then: see laser_failure_t::received. An attempt
+     * receiving fewer wrote the same sectors over the start of the buffer. */
+    int unanswered;
+    int received;
+
+    /* Set by the first 04h/01h BECOMING READY, and since when. */
+    int becoming_ready;
+    int64_t becoming_ready_since;
+    /* A MEDIUM MAY HAVE CHANGED taken, tray locked, for a wake-up: once. */
+    int woke_locked;
+    /* Whether the drive, stopped, has been told to start: once a command. */
+    int start_sent;
+} cdb_run_t;
+
+/* What a step makes of a failed attempt. */
+typedef enum {
+    CDB_NOT_THIS = 0,   /* not this step's failure: the next one looks at it */
+    CDB_END,            /* the command ends, with cdb_run_t::result */
+    CDB_AGAIN,          /* sent again, the attempt not counted */
+    CDB_RETRY,          /* sent again, the attempt counted */
+} cdb_step_t;
+
+/* The command ends with @p result, the step having logged why. */
+static cdb_step_t cdb_end(cdb_run_t *run, laser_status_t result)
 {
-    const int max_attempts = limits->max_attempts;
-    const int max_resets = limits->max_resets;
+    run->reason_logged = 1;
+    run->result = result;
+    return CDB_END;
+}
 
-    if (why != NULL) {
-        why->cause = LASER_FAILURE_OTHER;
-        why->sense_key = 0xff;
-        why->asc = 0;
-        why->received = 0;
+/* The device has left the bus. No retry can bring it back, and each would
+ * cost a full set of USB timeouts. Reported as its own status: an I/O error
+ * would invite retries, and MEDIA_GONE would say the drive answered. */
+static cdb_step_t cdb_device_gone(cdb_run_t *run)
+{
+    LOGW("token=%d: device no longer present, not retrying", run->token);
+    run->entry->device_gone = 1;
+    run->result = LASER_ERR_NO_DEVICE;
+    return CDB_END;
+}
+
+/* The sense of this attempt, kept for the final failure. */
+static void cdb_note_sense(cdb_run_t *run)
+{
+    run->last_sense_key = run->sense_key;
+    run->last_asc = run->asc;
+    run->last_ascq = run->ascq;
+}
+
+/* A read stopped in its data phase: the bytes received are the sectors
+ * before the one it stopped on, see laser_failure_t::received. */
+static void cdb_note_received(cdb_run_t *run)
+{
+    if (run->data_in && run->actual_len != NULL &&
+        *run->actual_len > run->received && *run->actual_len < run->data_len) {
+        run->received = *run->actual_len;
     }
+}
 
-    /* Caller bugs, caught here because their symptoms appear far from the
-     * cause: an oversized cdb_len overflows the CBW's 16-byte field, and a
-     * NULL buffer with a data length announces a data phase that never
-     * happens, ending in a Reset Recovery with nothing in the log pointing
-     * at the mistake. */
+/* Why a read failed, for the caller. */
+static void cdb_note_cause(cdb_run_t *run, laser_failure_cause_t cause)
+{
+    if (run->why != NULL) {
+        run->why->cause = cause;
+    }
+}
+
+/* Caller bugs, caught here because their symptoms appear far from the cause:
+ * an oversized cdb_len overflows the CBW's 16-byte field, and a NULL buffer
+ * with a data length announces a data phase that never happens, ending in a
+ * Reset Recovery with nothing in the log pointing at the mistake. */
+static laser_status_t cdb_check_arguments(int token, const uint8_t *cdb,
+                                          int cdb_len, const uint8_t *data,
+                                          int data_len)
+{
     if (cdb == NULL || cdb_len <= 0 || cdb_len > 16) {
         LOGE("token=%d: invalid CDB (%p, %d bytes; expected 1-16)",
              token, (const void *)cdb, cdb_len);
@@ -509,6 +621,545 @@ static laser_status_t scsi_cdb(int token, const uint8_t *cdb, int cdb_len,
              "budget; prefer laser_read_blocks()/read_cd_blocks()",
              token, data_len, LASER_MAX_BYTES_PER_TRANSFER);
     }
+    return LASER_OK;
+}
+
+/* Whether the command may be sent at all, LASER_OK if so. Checked before
+ * io_lock - see the lock order in registry.c - and so before queueing on it:
+ * a command arriving during teardown does not first wait out the transaction
+ * in progress. */
+static laser_status_t cdb_check_entry(laser_entry_t *entry, int token,
+                                      const uint8_t *cdb,
+                                      int css_state_changing)
+{
+    /* Refused outside any session rather than wrapped in one: exclusion over
+     * a single transaction is io_lock already, and what needs protecting is
+     * the sequence, which only the consumer can see. This stops an
+     * undeclared consumer from taking an AGID mid-handshake. */
+    if (css_state_changing && !laser_css_session_is_open(entry)) {
+        LOGE("token=%d, usb %04x:%04x: CSS command 0x%02x issued with no "
+             "session open - refused. Call laser_css_session_begin() "
+             "first; see the session contract in laser.h",
+             token, entry->vid, entry->pid, cdb[0]);
+        return LASER_ERR_INVALID;
+    }
+    if (laser_must_stop(entry))
+        return LASER_ERR_CANCELLED;
+    if (entry->device_gone)
+        return LASER_ERR_NO_DEVICE;
+    return LASER_OK;
+}
+
+static cdb_step_t cdb_succeeded(cdb_run_t *run, const struct timespec *started)
+{
+    laser_entry_t *entry = run->entry;
+
+    /* A success after retries is logged: otherwise a drive limping through
+     * its budget on every command looks, in the log, like one answering at
+     * once. */
+    if (run->attempt > 1) {
+        LOGW("token=%d: cdb 0x%02x%s succeeded on attempt %d - "
+             "earlier attempts failed and were retried",
+             run->token, run->cdb[0], run->where, run->attempt);
+    }
+    /* Only a read following the previous one is a sample: a seek costs what
+     * a slow link does, and a classification - the UDF walk, the IFOs - is
+     * mostly seeks. And only a READ(10): READ CD is of a CD, which a drive
+     * reads at a few times its 176 KiB/s, well under the rate a DVD or a BD
+     * on a starved drive is told by - a Video CD read at 694 KiB/s was
+     * reported as one. */
+    if (run->is_read) {
+        if (run->read_lba == entry->xfer_next_lba && run->cdb[0] == 0x28)
+            sample_throughput_locked(entry, run->data_len, started);
+        entry->xfer_next_lba = run->read_lba + run->read_count;
+        entry->unanswered_count = 0;
+    }
+    run->result = LASER_OK;
+    return CDB_END;
+}
+
+/* The attempt ended in a Reset Recovery: there is no completed command left
+ * for REQUEST SENSE to explain. It still counts. For a read, tells whether
+ * the drive is to blame, or the sectors. */
+static cdb_step_t cdb_not_answered(cdb_run_t *run)
+{
+    laser_entry_t *entry = run->entry;
+
+    /* The budget this attempt counts against: a read's resets, at most one
+     * after a data phase that had all of a read's time. */
+    const int budget = !run->is_read ? run->max_attempts
+                     : entry->read_timed_out ? 1 : run->max_resets;
+    LOGW("token=%d: cdb 0x%02x%s ended in a Reset Recovery (attempt "
+         "%d/%d)", run->token, run->cdb[0], run->where,
+         run->is_read ? run->resets_in_a_row + 1 : run->attempt, budget);
+    if (!run->is_read)
+        return CDB_NOT_THIS;
+
+    run->resets_in_a_row++;
+    /* The drive had all the time it takes: not asked again - but for a drive
+     * saying it is spinning up, waited for by cdb_not_ready(). */
+    if (entry->read_timed_out && run->resets_in_a_row < run->max_resets)
+        run->resets_in_a_row = run->max_resets;
+    run->unanswered = 1;
+    cdb_note_received(run);
+
+    /* A read made ahead: nobody waits for these sectors, and nothing will be
+     * held against them. Not asked which is to blame, not read again - but
+     * remembered until the next read, for what the drive may yet say of
+     * it. */
+    if (run->ahead) {
+        LOGI("token=%d: cdb 0x%02x%s - not answered, and read "
+             "ahead: giving up on this read",
+             run->token, run->cdb[0], run->where);
+        entry->unanswered_lba = run->read_lba;
+        entry->unanswered_count = run->read_count;
+        /* Stuck on the sectors when it had all of a read's time: for the
+         * caller to judge, see read_chunked_entry() in read.c. */
+        if (entry->read_timed_out)
+            cdb_note_cause(run, LASER_FAILURE_NO_ANSWER);
+        return cdb_end(run, LASER_ERR_IO);
+    }
+
+    /* The drive, or these sectors? */
+    const int ready = unit_ready_after_reset_locked(entry, &run->sense_key,
+                                                    &run->asc, &run->ascq);
+    if (ready == BOT_FAIL_NO_DEVICE)
+        return cdb_device_gone(run);
+    if (run->sense_key != 0xff)
+        cdb_note_sense(run);
+
+    if (ready == 0) {
+        LOGW("token=%d: cdb 0x%02x%s - the drive did not answer "
+             "the read and answers that it is ready: these "
+             "sectors, giving up on this read",
+             run->token, run->cdb[0], run->where);
+        cdb_note_cause(run, LASER_FAILURE_NO_ANSWER);
+        return cdb_end(run, LASER_ERR_IO);
+    }
+
+    const medium_sense_t state =
+        laser_medium_sense(run->sense_key, run->asc, run->ascq);
+    if (state == MEDIUM_SENSE_LOADING) {
+        /* Spinning up: waited for by cdb_not_ready(), and the read is not
+         * held against the sectors. */
+        run->resets_in_a_row = 0;
+    } else if (state == MEDIUM_SENSE_OTHER &&
+               !laser_sense_medium_changed(run->asc, run->ascq) &&
+               run->resets_in_a_row >= run->max_resets) {
+        LOGW("token=%d: cdb 0x%02x%s - the drive did not answer "
+             "%d times in a row (sense %02x/%02x/%02x), giving "
+             "up on this read", run->token, run->cdb[0], run->where,
+             run->resets_in_a_row, run->sense_key, run->asc, run->ascq);
+        /* Stuck on the sectors if it answered nothing since; a drive saying
+         * why it is not ready is not. */
+        if (run->sense_key == 0xff)
+            cdb_note_cause(run, LASER_FAILURE_NO_ANSWER);
+        return cdb_end(run, LASER_ERR_IO);
+    }
+    return CDB_NOT_THIS;
+}
+
+/* Whether deferred sense is a MEDIUM ERROR this read may be told of. Not
+ * when it names a sector outside it: then it ends a read given up on
+ * elsewhere, and this one is sent again, as for any deferred sense. */
+static int deferred_error_in_read(const cdb_run_t *run,
+                                  const deferred_sense_t *deferred)
+{
+    return run->is_read &&
+           deferred->sense_key == SCSI_SENSE_KEY_MEDIUM_ERROR &&
+           !(deferred->lba_valid &&
+             (deferred->lba < run->read_lba ||
+              deferred->lba - run->read_lba >= run->read_count));
+}
+
+/* The drive failed the command: asks it why. A medium error that comes late,
+ * as deferred sense, is made out here; everything else is for the steps
+ * after this one. */
+static cdb_step_t cdb_failed(cdb_run_t *run)
+{
+    laser_entry_t *entry = run->entry;
+
+    if (run->is_read)
+        cdb_note_received(run);
+    deferred_sense_t deferred;
+    request_sense_locked(entry, &run->sense_key, &run->asc, &run->ascq,
+                         &deferred);
+    cdb_note_sense(run);
+
+    if (!deferred_error_in_read(run, &deferred))
+        return CDB_NOT_THIS;
+
+    /* A drive given up on while it tries a sector again goes on trying - a
+     * Reset Recovery resets the bridge, not the drive - answers nothing
+     * meanwhile, and when it is done says how it ended to the command that
+     * comes next, as deferred sense. To a read that has itself gone
+     * unanswered, or to the first read of sectors a read-ahead was not
+     * answered for, a deferred MEDIUM ERROR is the answer that was waited
+     * for: these sectors do not read, and asking again starts the drive on
+     * them again, for as long - a quarter of a minute a time, on the sectors
+     * a protection puts on a disc for this. */
+    const int asked_before = run->unanswered ||
+        (entry->unanswered_count != 0 &&
+         run->read_lba < entry->unanswered_lba + entry->unanswered_count &&
+         entry->unanswered_lba < run->read_lba + run->read_count);
+    if (asked_before) {
+        LOGW("token=%d: cdb 0x%02x%s - not answered, and the drive "
+             "says since that it could not read (%02x/%02x/%02x): "
+             "these sectors, giving up on this read", run->token,
+             run->cdb[0], run->where, deferred.sense_key, deferred.asc,
+             deferred.ascq);
+        run->sense_key = deferred.sense_key;
+        run->asc = deferred.asc;
+        run->ascq = deferred.ascq;
+        cdb_note_sense(run);
+        entry->unanswered_count = 0;
+        cdb_note_cause(run, LASER_FAILURE_NO_ANSWER);
+        return cdb_end(run, LASER_ERR_IO);
+    }
+
+    /* A read the drive failed, after its own retries, explaining it with a
+     * deferred MEDIUM ERROR: some drives report this way the error of the
+     * command that just failed - each attempt as long, the same sense each
+     * time. Commands go one at a time over the transport, the one before
+     * this read completed: the failure is this read's, a medium error,
+     * rather than a reason unknown that the whole LASER_MAX_RETRIES budget
+     * is spent on - six quarters of a minute a read, on a DVD whose IFO's
+     * backup copy does not read. */
+    if (run->sense_key == 0xff) {
+        if (!entry->deferred_medium_noted) {
+            entry->deferred_medium_noted = 1;
+            LOG_QUIRK(entry, "a failed read's medium error (%02x/%02x/%02x) "
+                      "reported as deferred sense: read as this "
+                      "read's (further occurrences not logged)",
+                      deferred.sense_key, deferred.asc, deferred.ascq);
+        }
+        run->sense_key = deferred.sense_key;
+        run->asc = deferred.asc;
+        run->ascq = deferred.ascq;
+        cdb_note_sense(run);
+    }
+    return CDB_NOT_THIS;
+}
+
+/* Disc gone or swapped: never retried, so that an ejection is felt at once.
+ * Every 3Ah qualifier, unlike in the spin-up wait: that wait has already run,
+ * so a fresh 3Ah here means the disc really is gone. */
+static cdb_step_t cdb_medium_gone(cdb_run_t *run, medium_sense_t medium)
+{
+    laser_entry_t *entry = run->entry;
+
+    if (medium == MEDIUM_SENSE_ABSENT || medium == MEDIUM_SENSE_TRAY_OPEN) {
+        LOGW("token=%d: no disc present (%02x/%02x/%02x), not retrying",
+             run->token, run->sense_key, run->asc, run->ascq);
+        laser_disc_changed_locked(entry);
+        run->result = LASER_ERR_MEDIA_GONE;
+        return CDB_END;
+    }
+    if (!laser_sense_medium_changed(run->asc, run->ascq))
+        return CDB_NOT_THIS;
+
+    /* Right after the drive said it was becoming ready - to this command, or
+     * to a spin-up wait that gave up - this is the NOT READY TO READY change
+     * that ends a spin-up, not a disc swap. Retried at once; once only, since
+     * both flags are cleared. */
+    if (run->becoming_ready || entry->wait_state != LASER_WAIT_READY) {
+        LOGI("token=%d: drive now ready (06/28/00 after spin-up), "
+             "retrying cdb 0x%02x", run->token, run->cdb[0]);
+        run->becoming_ready = 0;
+        entry->wait_state = LASER_WAIT_READY;
+        return CDB_AGAIN;
+    }
+    /* With the tray locked, no disc went in or out: a drive back from
+     * standby without having said it was becoming ready. Retried at once,
+     * once. */
+    if (entry->tray_locked && !run->woke_locked) {
+        LOGI("token=%d: medium may have changed, tray locked - the "
+             "drive waking, retrying cdb 0x%02x", run->token, run->cdb[0]);
+        run->woke_locked = 1;
+        return CDB_AGAIN;
+    }
+    LOGW("token=%d: medium may have changed, not retrying", run->token);
+    laser_disc_changed_locked(entry);
+    run->result = LASER_ERR_MEDIA_GONE;
+    return CDB_END;
+}
+
+/* Copy-protection refusals. None is retried, but they mean different things
+ * to the caller, who cannot recover the qualifier once this function has
+ * returned. */
+static cdb_step_t cdb_copy_protection(cdb_run_t *run)
+{
+    laser_entry_t *entry = run->entry;
+
+    switch (run->ascq) {
+    case SCSI_ASCQ_CP_SCRAMBLED:
+        LOGW("token=%d: cdb 0x%02x%s refused, scrambled sector without "
+             "authentication (sense %02x/%02x/%02x)",
+             run->token, run->cdb[0], run->where,
+             run->sense_key, run->asc, run->ascq);
+        return cdb_end(run, LASER_ERR_SCRAMBLED);
+    case SCSI_ASCQ_CP_AUTH_FAILURE:
+    case SCSI_ASCQ_CP_KEY_NOT_PRESENT:
+    case SCSI_ASCQ_CP_KEY_NOT_ESTABLISHED:
+        LOGW("token=%d: cdb 0x%02x refused, no CSS session in force "
+             "(sense %02x/%02x/%02x) - re-authentication may make "
+             "this succeed", run->token, run->cdb[0],
+             run->sense_key, run->asc, run->ascq);
+        return cdb_end(run, LASER_ERR_NO_KEY);
+    case SCSI_ASCQ_CP_REGION_MISMATCH:
+    case SCSI_ASCQ_CP_REGION_PERMANENT:
+        LOGW("token=%d, usb %04x:%04x: cdb 0x%02x refused on REGION "
+             "(sense %02x/%02x/%02x) - the disc's region does not "
+             "match the drive's; this is not an authentication "
+             "problem and no amount of key exchange will fix it",
+             run->token, entry->vid, entry->pid, run->cdb[0],
+             run->sense_key, run->asc, run->ascq);
+        return cdb_end(run, LASER_ERR_REGION);
+    default:
+        LOGW("token=%d: cdb 0x%02x refused, unassigned copy-protection "
+             "qualifier (sense %02x/%02x/%02x)",
+             run->token, run->cdb[0], run->sense_key, run->asc, run->ascq);
+        return cdb_end(run, LASER_ERR_REFUSED);
+    }
+}
+
+/* What the drive will answer the same way every time, and what must not be
+ * asked twice. */
+static cdb_step_t cdb_final_answer(cdb_run_t *run, medium_sense_t medium)
+{
+    /* Told apart before the generic refusal below swallows them. */
+    if (run->sense_key == SCSI_SENSE_KEY_ILLEGAL_REQUEST &&
+        run->asc == SCSI_ASC_COPY_PROTECTION)
+        return cdb_copy_protection(run);
+
+    /* Permanently refused: six delayed retries per read would turn a clean
+     * error into what a user experiences as a hang. BLANK CHECK with them:
+     * nothing is recorded where the command reads, the area of a recordable
+     * disc past what was written, and nothing will be. */
+    if (run->sense_key == SCSI_SENSE_KEY_ILLEGAL_REQUEST ||
+        run->sense_key == SCSI_SENSE_KEY_DATA_PROTECT ||
+        run->sense_key == SCSI_SENSE_KEY_BLANK_CHECK) {
+        LOGW("token=%d: cdb 0x%02x%s permanently refused "
+             "(sense %02x/%02x/%02x), not retrying",
+             run->token, run->cdb[0], run->where,
+             run->sense_key, run->asc, run->ascq);
+        return cdb_end(run, LASER_ERR_REFUSED);
+    }
+
+    /* An unreadable sector: not tried again, see
+     * SCSI_SENSE_KEY_MEDIUM_ERROR. Nor is a HARDWARE ERROR, which the drive
+     * answers after trying as hard - but only a medium error is the disc's,
+     * for the caller to hold against the blocks, and a TIMEOUT ON LOGICAL
+     * UNIT, which a BD drive answered on a protected DVD's unreadable sectors
+     * where another drive answered a medium error. */
+    if (run->is_read && (run->sense_key == SCSI_SENSE_KEY_MEDIUM_ERROR ||
+                         run->sense_key == SCSI_SENSE_KEY_HARDWARE_ERROR)) {
+        LOGW("token=%d: cdb 0x%02x%s unreadable "
+             "(sense %02x/%02x/%02x), giving up on this read",
+             run->token, run->cdb[0], run->where,
+             run->sense_key, run->asc, run->ascq);
+        if (run->sense_key == SCSI_SENSE_KEY_MEDIUM_ERROR ||
+            (run->asc == SCSI_ASC_LU_FAILURE &&
+             run->ascq == SCSI_ASCQ_LU_TIMEOUT))
+            cdb_note_cause(run, LASER_FAILURE_MEDIUM);
+        return cdb_end(run, LASER_ERR_IO);
+    }
+
+    /* A non-idempotent command the drive may have acted on: stop here,
+     * unless its CBW never went out. Only here, after the sense has been
+     * read and classified above: REQUEST SENSE replays nothing, and without
+     * it a refused key command - a region mismatch during the handshake, a
+     * disc gone - reached libdvdcss as a bare I/O error. */
+    if (!run->idempotent && run->rc != BOT_FAIL_NOT_SENT) {
+        LOGW("token=%d: key command 0x%02x failed after its CBW was sent "
+             "(sense %02x/%02x/%02x), not retrying - the drive's state may "
+             "have advanced", run->token, run->cdb[0],
+             run->sense_key, run->asc, run->ascq);
+        return cdb_end(run, LASER_ERR_IO);
+    }
+
+    /* Not ready until somebody goes to the drive: waiting thirty seconds, as
+     * for one becoming ready, brings nothing. */
+    if (medium == MEDIUM_SENSE_INTERVENTION) {
+        LOGW("token=%d: cdb 0x%02x%s - the drive asks for manual "
+             "intervention (sense %02x/%02x/%02x), not retrying",
+             run->token, run->cdb[0], run->where,
+             run->sense_key, run->asc, run->ascq);
+        return cdb_end(run, LASER_ERR_IO);
+    }
+    return CDB_NOT_THIS;
+}
+
+/* A drive stopped, or spinning up: waited for, without spending attempts -
+ * but by a command of one attempt, which waits for nothing. */
+static cdb_step_t cdb_not_ready(cdb_run_t *run, medium_sense_t medium)
+{
+    laser_entry_t *entry = run->entry;
+
+    if (run->max_attempts <= 1)
+        return CDB_NOT_THIS;
+
+    /* Stopped, and saying it will stay so until told to start: told, once,
+     * without waiting for the spin-up - the wait below does, the drive
+     * answering "becoming ready" from then on. A second such answer gets the
+     * ordinary delayed retry. */
+    if (medium == MEDIUM_SENSE_START_NEEDED && !run->start_sent) {
+        static const uint8_t start_unit[6] = {
+            0x1b, 0x01 /* IMMED */, 0x00, 0x00, 0x01 /* START */, 0x00,
+        };
+        LOGI("token=%d: cdb 0x%02x: drive stopped (sense %02x/%02x/%02x),"
+             " starting it", run->token, run->cdb[0],
+             run->sense_key, run->asc, run->ascq);
+        run->start_sent = 1;
+        laser_command_locked(entry, start_unit, sizeof(start_unit), NULL,
+                             0, NULL, NULL, NULL, NULL, NULL);
+        laser_retry_delay(entry, run->idempotent);
+        return CDB_AGAIN;
+    }
+
+    /* A drive waking from standby answers "becoming ready" far longer than
+     * LASER_MAX_RETRIES covers: a Blu-ray drive idle for a few minutes took
+     * 45 s, past the spin-up wait at registration. Waited out under
+     * LASER_BECOMING_READY_MAX_WALL_MS; cancellation is still checked on
+     * every round. */
+    if (medium == MEDIUM_SENSE_LOADING) {
+        if (!run->becoming_ready) {
+            run->becoming_ready = 1;
+            run->becoming_ready_since = laser_monotonic_ms_now();
+            LOGI("token=%d: cdb 0x%02x: drive becoming ready, waiting up "
+                 "to %dms", run->token, run->cdb[0],
+                 LASER_BECOMING_READY_MAX_WALL_MS);
+        }
+        if (laser_monotonic_ms_now() - run->becoming_ready_since <
+            LASER_BECOMING_READY_MAX_WALL_MS) {
+            laser_retry_delay(entry, run->idempotent);
+            return CDB_AGAIN;
+        }
+    }
+    return CDB_NOT_THIS;
+}
+
+/* Nothing above settled it: the ordinary retry, delayed. */
+static cdb_step_t cdb_retry(cdb_run_t *run)
+{
+    if (run->asc == SCSI_ASC_MEDIUM_MAY_HAVE_CHANGED &&
+        run->ascq == SCSI_ASCQ_FORMAT_LAYER_CHANGED) {
+        /* A dual-layer DVD crossing layers, around the middle of a film: the
+         * read that follows normally succeeds. */
+        LOGW("token=%d: format layer changed (dual-layer boundary), "
+             "retrying", run->token);
+    }
+
+    /* UNIT ATTENTION clears itself by being reported: at once. Anything
+     * else - not ready, a transport error, an unexpected sense - waits. */
+    if (run->sense_key != SCSI_SENSE_KEY_UNIT_ATTENTION &&
+        run->attempt < run->max_attempts)
+        laser_retry_delay(run->entry, run->idempotent);
+    return CDB_RETRY;
+}
+
+/* What a failed attempt calls for: each step in turn, until one knows. */
+static cdb_step_t cdb_judge(cdb_run_t *run, int csw_status)
+{
+    if (run->rc == BOT_FAIL_NOT_SENT)
+        run->cbw_never_sent++;
+    if (run->rc == BOT_FAIL_NO_DEVICE)
+        return cdb_device_gone(run);
+
+    /* A read given up on in its data phase, asked to stop: nothing learnt of
+     * the sectors. */
+    if (run->rc == BOT_FAIL_CANCELLED) {
+        if (!run->ahead)
+            LOGI("token=%d: cancelled, abandoning cdb 0x%02x%s in its "
+                 "data phase, Reset Recovery done", run->token, run->cdb[0],
+                 run->where);
+        run->result = LASER_ERR_CANCELLED;
+        return CDB_END;
+    }
+
+    cdb_step_t step = CDB_NOT_THIS;
+    if (run->rc == BOT_FAIL_PHASE_ERROR)
+        step = cdb_not_answered(run);
+    else {
+        if (csw_status == USB_BOT_STATUS_FAIL)
+            step = cdb_failed(run);
+        run->resets_in_a_row = 0;
+    }
+
+    const medium_sense_t medium =
+        laser_medium_sense(run->sense_key, run->asc, run->ascq);
+    if (step == CDB_NOT_THIS)
+        step = cdb_medium_gone(run, medium);
+    if (step == CDB_NOT_THIS)
+        step = cdb_final_answer(run, medium);
+    if (step == CDB_NOT_THIS)
+        step = cdb_not_ready(run, medium);
+    if (step == CDB_NOT_THIS)
+        step = cdb_retry(run);
+    return step;
+}
+
+/* The command has ended: what is left to say of it, and to the caller. */
+static void cdb_conclude(cdb_run_t *run, int attempts_made)
+{
+    laser_entry_t *entry = run->entry;
+
+    /* Every attempt failed before the CBW left: the device is gone, whatever
+     * libusb called it. A descriptor closed under the handle, or a controller
+     * tearing the URB down before marking the device absent, gives
+     * LIBUSB_ERROR_IO rather than NO_DEVICE, which one attempt cannot tell
+     * from a bridge having a bad moment - but a device that will not take 31
+     * bytes on any of LASER_MAX_RETRIES attempts is not there. Never over a
+     * cancellation, which the caller asked for, nor over the one attempt of
+     * laser_scsi_cdb_once(), which says too little. */
+    if (run->result != LASER_OK && run->result != LASER_ERR_CANCELLED &&
+        run->max_attempts > 1 && attempts_made > 0 &&
+        run->cbw_never_sent == attempts_made) {
+        LOGW("token=%d: cdb 0x%02x - the CBW could not be sent on any of "
+             "%d attempt(s); treating the device as gone",
+             run->token, run->cdb[0], attempts_made);
+        entry->device_gone = 1;
+        run->result = LASER_ERR_NO_DEVICE;
+    }
+
+    /* LASER_ERR_IO by default: the budget spent. Summed up here, unless a
+     * step has already said why - which the non-idempotent path always
+     * has. */
+    if (run->result == LASER_ERR_IO) {
+        if (run->idempotent && !run->reason_logged) {
+            LOGW("token=%d: cdb 0x%02x%s failed after %d attempt(s) "
+                 "(last sense %02x/%02x/%02x)",
+                 run->token, run->cdb[0], run->where, attempts_made,
+                 run->last_sense_key, run->last_asc, run->last_ascq);
+        }
+
+        /* The drive failed the command outright - not a refusal of one
+         * sector or key, answered at once: polls give it time to recover. */
+        entry->last_failure_ms = laser_monotonic_ms_now();
+    }
+
+    if (run->why != NULL) {
+        run->why->sense_key = run->last_sense_key;
+        run->why->asc = run->last_asc;
+        if (run->result == LASER_ERR_IO)
+            run->why->received = run->received;
+    }
+}
+
+static laser_status_t scsi_cdb(int token, const uint8_t *cdb, int cdb_len,
+                               uint8_t *data, int data_len, int data_in,
+                               int *actual_len, const cdb_limits_t *limits,
+                               laser_failure_t *why)
+{
+    if (why != NULL) {
+        *why = (laser_failure_t){ .cause = LASER_FAILURE_OTHER,
+                                  .sense_key = 0xff };
+    }
+
+    laser_status_t st = cdb_check_arguments(token, cdb, cdb_len, data,
+                                            data_len);
+    if (st != LASER_OK)
+        return st;
 
     /* A lookup, never a registration: a command on an unclaimed token is a
      * caller bug, and registering here would create an entry nobody
@@ -523,604 +1174,76 @@ static laser_status_t scsi_cdb(int token, const uint8_t *cdb, int cdb_len,
     /* Whether this command changes CSS authentication state decides two
      * things: whether a session is required, and whether a retry is safe. */
     const int css_state_changing = laser_cdb_changes_css_state(cdb, cdb_len);
-
-    /* Refused outside any session rather than wrapped in one: exclusion over
-     * a single transaction is io_lock already, and what needs protecting is
-     * the sequence, which only the consumer can see. This stops an
-     * undeclared consumer from taking an AGID mid-handshake.
-     *
-     * Checked before io_lock - see the lock order in registry.c. */
-    if (css_state_changing && !laser_css_session_is_open(entry)) {
-        LOGE("token=%d, usb %04x:%04x: CSS command 0x%02x issued with no "
-             "session open - refused. Call laser_css_session_begin() "
-             "first; see the session contract in laser.h",
-             token, entry->vid, entry->pid, cdb[0]);
+    st = cdb_check_entry(entry, token, cdb, css_state_changing);
+    if (st != LASER_OK) {
         laser_unpin(entry);
-        return LASER_ERR_INVALID;
+        return st;
     }
 
-    /* Before queueing on io_lock, so that a command arriving during teardown
-     * does not first wait out the transaction in progress. */
-    if (laser_must_stop(entry)) {
-        laser_unpin(entry);
-        return LASER_ERR_CANCELLED;
-    }
-
-    if (entry->device_gone) {
-        laser_unpin(entry);
-        return LASER_ERR_NO_DEVICE;
-    }
-
-    pthread_mutex_lock(&entry->io_lock);
-
-    laser_status_t result = LASER_ERR_IO;
-
-    /* Is this command safe to send twice? Reads are. A command changing CSS
-     * state is not: each accepted handshake step advances the drive's state
-     * machine, and every accepted AGID request takes one of the drive's four
-     * AGIDs - a retry through a UNIT ATTENTION could exhaust them until the
-     * drive is unplugged. Recovering such a failure - invalidating the AGID
-     * and starting over - is libdvdcss's job.
-     *
-     * Not keyed on direction: three handshake steps are REPORT KEY, which is
-     * DATA-IN. And keyed on the same predicate as the session check, so that
-     * the read-only key queries libdvdcss uses to decide whether a disc is
-     * scrambled at all keep their retries. */
-    const int idempotent = !css_state_changing && (data_in || data_len == 0);
-
-    /* Last sense seen, so that the final failure can say why. */
-    uint8_t last_sense_key = 0xff, last_asc = 0, last_ascq = 0;
-
-    /* Attempts made, and whether a branch below already explained the
-     * failure: the summary at the end must not claim a budget was exhausted
-     * when the loop broke out on the first refusal. */
-    int attempts_made = 0;
-    int reason_logged = 0;
-
-    /* Attempts that failed before the CBW could be handed over - see the
-     * verdict after the loop. */
-    int cbw_never_sent = 0;
-
-    /* Set by the first 04h/01h BECOMING READY: see its branch below. */
-    int becoming_ready = 0;
-    /* A MEDIUM MAY HAVE CHANGED taken, tray locked, for a wake-up: once. */
-    int woke_locked = 0;
-    int64_t becoming_ready_since = 0;
-
-    /* Which sectors a read asks for, appended to its messages; and its
-     * Reset Recoveries in a row, see LASER_READ_MAX_RESETS. */
-    char where[40];
-    uint32_t read_lba = 0, read_count = 0;
-    const int is_read = describe_read(cdb, cdb_len, where, sizeof(where),
-                                      &read_lba, &read_count);
-    int resets_in_a_row = 0;
+    cdb_run_t run = {
+        .entry = entry,
+        .token = token,
+        .cdb = cdb,
+        .data_len = data_len,
+        .data_in = data_in,
+        .actual_len = actual_len,
+        .max_attempts = limits->max_attempts,
+        .max_resets = limits->max_resets,
+        .why = why,
+        .idempotent = !css_state_changing && (data_in || data_len == 0),
+        .result = LASER_ERR_IO,
+        .last_sense_key = 0xff,
+    };
+    run.is_read = describe_read(cdb, cdb_len, run.where, sizeof(run.where),
+                                &run.read_lba, &run.read_count);
+    run.ahead = run.is_read && run.max_resets < LASER_READ_MAX_RESETS;
     /* A read's own time, unless the caller gives another. */
     const unsigned data_timeout = limits->data_timeout_ms != 0
                                 ? limits->data_timeout_ms
-                                : is_read ? BOT_DATA_TIMEOUT_READ : 0;
-    /* A read made ahead (see below): given up on when the reader jumps
-     * elsewhere, which is routine and not logged. */
-    const int ahead = is_read && max_resets < LASER_READ_MAX_RESETS;
+                                : run.is_read ? BOT_DATA_TIMEOUT_READ : 0;
+    int attempts_made = 0;
 
-    /* Whether an attempt of this read went unanswered, and the most bytes
-     * one had received by then: see laser_failure_t::received. An attempt
-     * receiving fewer wrote the same sectors over the start of the buffer. */
-    int unanswered = 0;
-    int received = 0;
+    pthread_mutex_lock(&entry->io_lock);
 
-    /* Whether the drive, stopped, has been told to start: once a command. */
-    int start_sent = 0;
-
-    for (int attempt = 1; attempt <= max_attempts; attempt++) {
+    for (int attempt = 1; attempt <= run.max_attempts; attempt++) {
         attempts_made = attempt;
+        run.attempt = attempt;
 
         /* Cancellation is honoured between attempts: a transfer already
          * handed to the kernel runs to its timeout, but no further attempt
          * follows. So is an abort, the "becoming ready" wait included: each
          * of its rounds is an attempt. */
         if (laser_must_stop(entry)) {
-            if (!ahead)
+            if (!run.ahead)
                 LOGI("token=%d: cancelled, abandoning cdb 0x%02x after %d "
                      "attempt(s)", token, cdb[0], attempt - 1);
-            result = LASER_ERR_CANCELLED;
+            run.result = LASER_ERR_CANCELLED;
             break;
         }
 
-        /* Local to this attempt: request_sense_locked() below issues its
-         * own BOT transaction, and this value must survive it intact. */
+        run.sense_key = 0xff;
+        run.asc = 0;
+        run.ascq = 0;
         int csw_status = -1;
-        struct timespec xfer_started;
-        clock_gettime(CLOCK_MONOTONIC, &xfer_started);
+        struct timespec started;
+        clock_gettime(CLOCK_MONOTONIC, &started);
+        run.rc = laser_bot_send_locked(entry, cdb, cdb_len, data, data_len,
+                                       data_in, data_timeout, actual_len,
+                                       &csw_status);
 
-        int rc = laser_bot_send_locked(entry, cdb, cdb_len, data, data_len,
-                                         data_in, data_timeout, actual_len,
-                                         &csw_status);
-        if (rc == 0) {
-            /* A success after retries is logged: otherwise a drive limping
-             * through its budget on every command looks, in the log, like
-             * one answering at once. */
-            if (attempt > 1) {
-                LOGW("token=%d: cdb 0x%02x%s succeeded on attempt %d - "
-                     "earlier attempts failed and were retried",
-                     token, cdb[0], where, attempt);
-            }
-            /* Only a read following the previous one is a sample: a seek
-             * costs what a slow link does, and a classification - the UDF
-             * walk, the IFOs - is mostly seeks. And only a READ(10): READ CD
-             * is of a CD, which a drive reads at a few times its 176 KiB/s,
-             * well under the rate a DVD or a BD on a starved drive is told
-             * by - a Video CD read at 694 KiB/s was reported as one. */
-            if (is_read) {
-                if (read_lba == entry->xfer_next_lba && cdb[0] == 0x28)
-                    sample_throughput_locked(entry, data_len, &xfer_started);
-                entry->xfer_next_lba = read_lba + read_count;
-                entry->unanswered_count = 0;
-            }
-            result = LASER_OK;
+        const cdb_step_t step = run.rc == 0 ? cdb_succeeded(&run, &started)
+                                            : cdb_judge(&run, csw_status);
+        if (step == CDB_END)
             break;
-        }
-
-        if (rc == BOT_FAIL_NOT_SENT) {
-            cbw_never_sent++;
-        }
-
-        if (rc == BOT_FAIL_NO_DEVICE) {
-            /* No retry can bring the drive back, and each would cost a full
-             * set of USB timeouts. Reported as its own status: an I/O error
-             * would invite retries, and MEDIA_GONE would say the drive
-             * answered. */
-            LOGW("token=%d: device no longer present, not retrying", token);
-            entry->device_gone = 1;
-            result = LASER_ERR_NO_DEVICE;
-            break;
-        }
-
-        /* A read given up on in its data phase, asked to stop: nothing
-         * learnt of the sectors. */
-        if (rc == BOT_FAIL_CANCELLED) {
-            if (!ahead)
-                LOGI("token=%d: cancelled, abandoning cdb 0x%02x%s in its "
-                     "data phase, Reset Recovery done", token, cdb[0], where);
-            result = LASER_ERR_CANCELLED;
-            break;
-        }
-
-        uint8_t sense_key = 0xff, asc = 0, ascq = 0;
-        if (rc == BOT_FAIL_PHASE_ERROR) {
-            /* The device was just reset: there is no completed command left
-             * for REQUEST SENSE to explain. The attempt still counts. */
-            /* The budget this attempt counts against: a read's resets, at
-             * most one after a data phase that had all of a read's time. */
-            const int budget = !is_read ? max_attempts
-                             : entry->read_timed_out ? 1 : max_resets;
-            LOGW("token=%d: cdb 0x%02x%s ended in a Reset Recovery (attempt "
-                 "%d/%d)", token, cdb[0], where,
-                 is_read ? resets_in_a_row + 1 : attempt, budget);
-            if (is_read) {
-                resets_in_a_row++;
-                /* The drive had all the time it takes: not asked again -
-                 * but for a drive saying it is spinning up, waited for
-                 * below. */
-                if (entry->read_timed_out && resets_in_a_row < max_resets) {
-                    resets_in_a_row = max_resets;
-                }
-                unanswered = 1;
-                if (data_in && actual_len != NULL && *actual_len > received &&
-                    *actual_len < data_len) {
-                    received = *actual_len;
-                }
-
-                /* A read made ahead: nobody waits for these sectors, and
-                 * nothing will be held against them. Not asked which is to
-                 * blame, not read again - but remembered until the next
-                 * read, for what the drive may yet say of it. */
-                if (max_resets < LASER_READ_MAX_RESETS) {
-                    LOGI("token=%d: cdb 0x%02x%s - not answered, and read "
-                         "ahead: giving up on this read",
-                         token, cdb[0], where);
-                    entry->unanswered_lba = read_lba;
-                    entry->unanswered_count = read_count;
-                    reason_logged = 1;
-                    result = LASER_ERR_IO;
-                    /* Stuck on the sectors when it had all of a read's
-                     * time: for the caller to judge, see read_chunked() in
-                     * read.c. */
-                    if (why != NULL && entry->read_timed_out) {
-                        why->cause = LASER_FAILURE_NO_ANSWER;
-                    }
-                    break;
-                }
-
-                /* The drive, or these sectors? */
-                int ready = unit_ready_after_reset_locked(entry, &sense_key,
-                                                          &asc, &ascq);
-                if (ready == BOT_FAIL_NO_DEVICE) {
-                    LOGW("token=%d: device no longer present, not retrying",
-                         token);
-                    entry->device_gone = 1;
-                    result = LASER_ERR_NO_DEVICE;
-                    break;
-                }
-                if (sense_key != 0xff) {
-                    last_sense_key = sense_key;
-                    last_asc = asc;
-                    last_ascq = ascq;
-                }
-
-                const medium_sense_t state =
-                    laser_medium_sense(sense_key, asc, ascq);
-                if (ready == 0) {
-                    LOGW("token=%d: cdb 0x%02x%s - the drive did not answer "
-                         "the read and answers that it is ready: these "
-                         "sectors, giving up on this read",
-                         token, cdb[0], where);
-                    reason_logged = 1;
-                    result = LASER_ERR_IO;
-                    if (why != NULL) {
-                        why->cause = LASER_FAILURE_NO_ANSWER;
-                    }
-                    break;
-                }
-                if (state == MEDIUM_SENSE_LOADING) {
-                    /* Spinning up: waited for below, and the read is not
-                     * held against the sectors. */
-                    resets_in_a_row = 0;
-                } else if (state == MEDIUM_SENSE_OTHER &&
-                           !laser_sense_medium_changed(asc, ascq) &&
-                           resets_in_a_row >= max_resets) {
-                    LOGW("token=%d: cdb 0x%02x%s - the drive did not answer "
-                         "%d times in a row (sense %02x/%02x/%02x), giving "
-                         "up on this read", token, cdb[0], where,
-                         resets_in_a_row, sense_key, asc, ascq);
-                    reason_logged = 1;
-                    result = LASER_ERR_IO;
-                    /* Stuck on the sectors if it answered nothing since;
-                     * a drive saying why it is not ready is not. */
-                    if (why != NULL && sense_key == 0xff) {
-                        why->cause = LASER_FAILURE_NO_ANSWER;
-                    }
-                    break;
-                }
-            }
-        } else if (csw_status == USB_BOT_STATUS_FAIL) {
-            /* A read failed in its data phase: the bytes sent before are
-             * the sectors before the one it failed on - see
-             * laser_failure_t::received. */
-            if (is_read && data_in && actual_len != NULL &&
-                *actual_len > received && *actual_len < data_len) {
-                received = *actual_len;
-            }
-            deferred_sense_t deferred;
-            request_sense_locked(entry, &sense_key, &asc, &ascq, &deferred);
-            last_sense_key = sense_key;
-            last_asc = asc;
-            last_ascq = ascq;
-
-            /* A drive given up on while it tries a sector again goes on
-             * trying - a Reset Recovery resets the bridge, not the drive -
-             * answers nothing meanwhile, and when it is done says how it
-             * ended to the command that comes next, as deferred sense. To a
-             * read that has itself gone unanswered, or to the first read of
-             * sectors a read-ahead was not answered for, a deferred MEDIUM
-             * ERROR is the answer that was waited for: these sectors do not
-             * read, and asking again starts the drive on them again, for as
-             * long - a quarter of a minute a time, on the sectors a
-             * protection puts on a disc for this.
-             *
-             * Not when it names a sector outside the read: then it ends a
-             * read given up on elsewhere, and this one is sent again, as
-             * for any deferred sense. */
-            const int asked_before = unanswered ||
-                (entry->unanswered_count != 0 &&
-                 read_lba < entry->unanswered_lba + entry->unanswered_count &&
-                 entry->unanswered_lba < read_lba + read_count);
-            if (is_read && asked_before &&
-                deferred.sense_key == SCSI_SENSE_KEY_MEDIUM_ERROR &&
-                !(deferred.lba_valid && (deferred.lba < read_lba ||
-                                         deferred.lba - read_lba >= read_count))) {
-                LOGW("token=%d: cdb 0x%02x%s - not answered, and the drive "
-                     "says since that it could not read (%02x/%02x/%02x): "
-                     "these sectors, giving up on this read", token, cdb[0],
-                     where, deferred.sense_key, deferred.asc, deferred.ascq);
-                last_sense_key = deferred.sense_key;
-                last_asc = deferred.asc;
-                last_ascq = deferred.ascq;
-                entry->unanswered_count = 0;
-                reason_logged = 1;
-                result = LASER_ERR_IO;
-                if (why != NULL) {
-                    why->cause = LASER_FAILURE_NO_ANSWER;
-                }
-                break;
-            }
-
-            /* A read the drive failed, after its own retries, explaining it
-             * with a deferred MEDIUM ERROR: some drives report this way the
-             * error of the command that just failed - each attempt as long,
-             * the same sense each time. Commands go one at a time over the
-             * transport, the one before this read completed: the failure
-             * is this read's, a medium error, rather than a reason unknown
-             * that the whole LASER_MAX_RETRIES budget is spent on - six
-             * quarters of a minute a read, on a DVD whose IFO's backup
-             * copy does not read. Not when it names a sector outside the
-             * read, as above. */
-            if (is_read && sense_key == 0xff &&
-                deferred.sense_key == SCSI_SENSE_KEY_MEDIUM_ERROR &&
-                !(deferred.lba_valid && (deferred.lba < read_lba ||
-                                         deferred.lba - read_lba >= read_count))) {
-                if (!entry->deferred_medium_noted) {
-                    entry->deferred_medium_noted = 1;
-                    LOG_QUIRK(entry, "a failed read's medium error (%02x/%02x/%02x) "
-                              "reported as deferred sense: read as this "
-                              "read's (further occurrences not logged)",
-                              deferred.sense_key, deferred.asc, deferred.ascq);
-                }
-                sense_key = deferred.sense_key;
-                asc = deferred.asc;
-                ascq = deferred.ascq;
-                last_sense_key = sense_key;
-                last_asc = asc;
-                last_ascq = ascq;
-            }
-        }
-
-        if (rc != BOT_FAIL_PHASE_ERROR)
-            resets_in_a_row = 0;
-
-        /* Disc gone or swapped: never retried, so that an ejection is felt at
-         * once. Every 3Ah qualifier, unlike in the spin-up wait: that wait
-         * has already run, so a fresh 3Ah here means the disc really is
-         * gone. */
-        const medium_sense_t medium = laser_medium_sense(sense_key, asc, ascq);
-        if (medium == MEDIUM_SENSE_ABSENT || medium == MEDIUM_SENSE_TRAY_OPEN) {
-            LOGW("token=%d: no disc present (%02x/%02x/%02x), not retrying",
-                 token, sense_key, asc, ascq);
-            laser_disc_changed_locked(entry);
-            result = LASER_ERR_MEDIA_GONE;
-            break;
-        }
-        if (laser_sense_medium_changed(asc, ascq)) {
-            /* Right after the drive said it was becoming ready - to this
-             * command, or to a spin-up wait that gave up - this is the NOT
-             * READY TO READY change that ends a spin-up, not a disc swap.
-             * Retried at once, without spending an attempt; once only, since
-             * both flags are cleared. */
-            if (becoming_ready || entry->wait_state != LASER_WAIT_READY) {
-                LOGI("token=%d: drive now ready (06/28/00 after spin-up), "
-                     "retrying cdb 0x%02x", token, cdb[0]);
-                becoming_ready = 0;
-                entry->wait_state = LASER_WAIT_READY;
-                attempt--;
-                continue;
-            }
-            /* With the tray locked, no disc went in or out: a drive back
-             * from standby without having said it was becoming ready.
-             * Retried at once, once. */
-            if (entry->tray_locked && !woke_locked) {
-                LOGI("token=%d: medium may have changed, tray locked - the "
-                     "drive waking, retrying cdb 0x%02x", token, cdb[0]);
-                woke_locked = 1;
-                attempt--;
-                continue;
-            }
-            LOGW("token=%d: medium may have changed, not retrying", token);
-            laser_disc_changed_locked(entry);
-            result = LASER_ERR_MEDIA_GONE;
-            break;
-        }
-        /* Copy-protection refusals, told apart before the generic refusal
-         * below swallows them. None is retried, but they mean different
-         * things to the caller, who cannot recover the qualifier once this
-         * function has returned. */
-        if (sense_key == SCSI_SENSE_KEY_ILLEGAL_REQUEST &&
-            asc == SCSI_ASC_COPY_PROTECTION) {
-            switch (ascq) {
-            case SCSI_ASCQ_CP_SCRAMBLED:
-                LOGW("token=%d: cdb 0x%02x%s refused, scrambled sector without "
-                     "authentication (sense %02x/%02x/%02x)",
-                     token, cdb[0], where, sense_key, asc, ascq);
-                result = LASER_ERR_SCRAMBLED;
-                break;
-            case SCSI_ASCQ_CP_AUTH_FAILURE:
-            case SCSI_ASCQ_CP_KEY_NOT_PRESENT:
-            case SCSI_ASCQ_CP_KEY_NOT_ESTABLISHED:
-                LOGW("token=%d: cdb 0x%02x refused, no CSS session in force "
-                     "(sense %02x/%02x/%02x) - re-authentication may make "
-                     "this succeed", token, cdb[0], sense_key, asc, ascq);
-                result = LASER_ERR_NO_KEY;
-                break;
-            case SCSI_ASCQ_CP_REGION_MISMATCH:
-            case SCSI_ASCQ_CP_REGION_PERMANENT:
-                LOGW("token=%d, usb %04x:%04x: cdb 0x%02x refused on REGION "
-                     "(sense %02x/%02x/%02x) - the disc's region does not "
-                     "match the drive's; this is not an authentication "
-                     "problem and no amount of key exchange will fix it",
-                     token, entry->vid, entry->pid, cdb[0],
-                     sense_key, asc, ascq);
-                result = LASER_ERR_REGION;
-                break;
-            default:
-                LOGW("token=%d: cdb 0x%02x refused, unassigned copy-protection "
-                     "qualifier (sense %02x/%02x/%02x)",
-                     token, cdb[0], sense_key, asc, ascq);
-                result = LASER_ERR_REFUSED;
-                break;
-            }
-            reason_logged = 1;
-            break;
-        }
-
-        /* Permanently refused: the drive will answer the same way every
-         * time, and six delayed retries per read would turn a clean error
-         * into what a user experiences as a hang. BLANK CHECK with them:
-         * nothing is recorded where the command reads, the area of a
-         * recordable disc past what was written, and nothing will be. */
-        if (sense_key == SCSI_SENSE_KEY_ILLEGAL_REQUEST ||
-            sense_key == SCSI_SENSE_KEY_DATA_PROTECT ||
-            sense_key == SCSI_SENSE_KEY_BLANK_CHECK) {
-            LOGW("token=%d: cdb 0x%02x%s permanently refused "
-                 "(sense %02x/%02x/%02x), not retrying",
-                 token, cdb[0], where, sense_key, asc, ascq);
-            reason_logged = 1;
-            result = LASER_ERR_REFUSED;
-            break;
-        }
-
-        /* An unreadable sector: not tried again, see
-         * SCSI_SENSE_KEY_MEDIUM_ERROR. Nor is a HARDWARE ERROR, which the drive answers after trying
-         * as hard - but only a medium error is the disc's, for the caller
-         * to hold against the blocks, and a TIMEOUT ON LOGICAL UNIT, which
-         * a BD drive answered on a protected DVD's unreadable sectors where
-         * another drive answered a medium error. */
-        if (is_read && (sense_key == SCSI_SENSE_KEY_MEDIUM_ERROR ||
-                        sense_key == SCSI_SENSE_KEY_HARDWARE_ERROR)) {
-            LOGW("token=%d: cdb 0x%02x%s unreadable "
-                 "(sense %02x/%02x/%02x), giving up on this read",
-                 token, cdb[0], where, sense_key, asc, ascq);
-            reason_logged = 1;
-            result = LASER_ERR_IO;
-            if (why != NULL &&
-                (sense_key == SCSI_SENSE_KEY_MEDIUM_ERROR ||
-                 (sense_key == SCSI_SENSE_KEY_HARDWARE_ERROR &&
-                  asc == SCSI_ASC_LU_FAILURE &&
-                  ascq == SCSI_ASCQ_LU_TIMEOUT))) {
-                why->cause = LASER_FAILURE_MEDIUM;
-            }
-            break;
-        }
-
-        /* A non-idempotent command the drive may have acted on: stop here,
-         * unless its CBW never went out. Only here, after the sense has been
-         * read and classified above: REQUEST SENSE replays nothing, and
-         * without it a refused key command - a region mismatch during the
-         * handshake, a disc gone - reached libdvdcss as a bare I/O error. */
-        if (!idempotent && rc != BOT_FAIL_NOT_SENT) {
-            LOGW("token=%d: key command 0x%02x failed after its CBW was sent "
-                 "(sense %02x/%02x/%02x), not retrying - the drive's state may "
-                 "have advanced", token, cdb[0], sense_key, asc, ascq);
-            reason_logged = 1;
-            result = LASER_ERR_IO;
-            break;
-        }
-
-        /* Not ready until somebody goes to the drive: waiting thirty
-         * seconds, as for one becoming ready, brings nothing. */
-        if (medium == MEDIUM_SENSE_INTERVENTION) {
-            LOGW("token=%d: cdb 0x%02x%s - the drive asks for manual "
-                 "intervention (sense %02x/%02x/%02x), not retrying",
-                 token, cdb[0], where, sense_key, asc, ascq);
-            reason_logged = 1;
-            result = LASER_ERR_IO;
-            break;
-        }
-
-        /* Stopped, and saying it will stay so until told to start: told,
-         * once, without waiting for the spin-up - the wait below does, the
-         * drive answering "becoming ready" from then on. Without spending
-         * an attempt. A second such answer gets the ordinary delayed
-         * retry. */
-        if (medium == MEDIUM_SENSE_START_NEEDED && !start_sent &&
-            max_attempts > 1) {
-            static const uint8_t start_unit[6] = {
-                0x1b, 0x01 /* IMMED */, 0x00, 0x00, 0x01 /* START */, 0x00,
-            };
-            LOGI("token=%d: cdb 0x%02x: drive stopped (sense %02x/%02x/%02x),"
-                 " starting it", token, cdb[0], sense_key, asc, ascq);
-            start_sent = 1;
-            laser_command_locked(entry, start_unit, sizeof(start_unit), NULL,
-                                 0, NULL, NULL, NULL, NULL, NULL);
+        if (step == CDB_AGAIN)
             attempt--;
-            laser_retry_delay(entry, idempotent);
-            continue;
-        }
-
-        /* A drive waking from standby answers "becoming ready" far longer
-         * than LASER_MAX_RETRIES covers: a Blu-ray drive idle for a few
-         * minutes took 45 s, past the spin-up wait at registration. Waited
-         * out under LASER_BECOMING_READY_MAX_WALL_MS, without spending
-         * attempts; cancellation is still checked on every round. */
-        if (medium == MEDIUM_SENSE_LOADING && max_attempts > 1) {
-            if (!becoming_ready) {
-                becoming_ready = 1;
-                becoming_ready_since = laser_monotonic_ms_now();
-                LOGI("token=%d: cdb 0x%02x: drive becoming ready, waiting up "
-                     "to %dms", token, cdb[0],
-                     LASER_BECOMING_READY_MAX_WALL_MS);
-            }
-            if (laser_monotonic_ms_now() - becoming_ready_since <
-                LASER_BECOMING_READY_MAX_WALL_MS) {
-                attempt--;
-                laser_retry_delay(entry, idempotent);
-                continue;
-            }
-        }
-
-        if (asc == SCSI_ASC_MEDIUM_MAY_HAVE_CHANGED &&
-            ascq == SCSI_ASCQ_FORMAT_LAYER_CHANGED) {
-            /* A dual-layer DVD crossing layers, around the middle of a film:
-             * the read that follows normally succeeds, so the ordinary
-             * delayed retry below applies. */
-            LOGW("token=%d: format layer changed (dual-layer boundary), "
-                 "retrying", token);
-        }
-
-        /* UNIT ATTENTION clears itself by being reported: retry at once.
-         * Anything else - not ready, a transport error, an unexpected sense -
-         * gets the delayed retry. */
-        if (sense_key == SCSI_SENSE_KEY_UNIT_ATTENTION) {
-            continue;
-        }
-
-        if (attempt < max_attempts) {
-            laser_retry_delay(entry, idempotent);
-        }
     }
 
-    /* Every attempt failed before the CBW left: the device is gone, whatever
-     * libusb called it. A descriptor closed under the handle, or a controller
-     * tearing the URB down before marking the device absent, gives
-     * LIBUSB_ERROR_IO rather than NO_DEVICE, which one attempt cannot tell
-     * from a bridge having a bad moment - but a device that will not take 31
-     * bytes on any of LASER_MAX_RETRIES attempts is not there. Never over a
-     * cancellation, which the caller asked for, nor over the one attempt of
-     * laser_scsi_cdb_once(), which says too little. */
-    if (result != LASER_OK && result != LASER_ERR_CANCELLED &&
-        max_attempts > 1 && attempts_made > 0 &&
-        cbw_never_sent == attempts_made) {
-        LOGW("token=%d: cdb 0x%02x - the CBW could not be sent on any of "
-             "%d attempt(s); treating the device as gone",
-             token, cdb[0], attempts_made);
-        entry->device_gone = 1;
-        result = LASER_ERR_NO_DEVICE;
-        reason_logged = 1;
-    }
-
-    /* Every way out of the loop sets a status of laser.h, LASER_ERR_IO by
-     * default: the budget spent. Summed up here, unless a branch above has
-     * already said why - which the non-idempotent path always has. */
-    if (result == LASER_ERR_IO) {
-        if (idempotent && !reason_logged) {
-            LOGW("token=%d: cdb 0x%02x%s failed after %d attempt(s) "
-                 "(last sense %02x/%02x/%02x)",
-                 token, cdb[0], where, attempts_made,
-                 last_sense_key, last_asc, last_ascq);
-        }
-
-        /* The drive failed the command outright - not a refusal of one
-         * sector or key, answered at once: polls give it time to recover. */
-        entry->last_failure_ms = laser_monotonic_ms_now();
-    }
-
-    if (why != NULL) {
-        why->sense_key = last_sense_key;
-        why->asc = last_asc;
-        if (result == LASER_ERR_IO)
-            why->received = received;
-    }
+    cdb_conclude(&run, attempts_made);
 
     pthread_mutex_unlock(&entry->io_lock);
     laser_unpin(entry);
-    return result;
+    return run.result;
 }
 
 int laser_status_is_positional(int status)
