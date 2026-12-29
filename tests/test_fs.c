@@ -77,6 +77,45 @@ uint32_t laser_last_session_lba(int token)
     return last_session_lba;
 }
 
+/* The registry's, and the command asking whether the disc is still there:
+ * its answer, and what it does to the count of the medium's changes. */
+static unsigned generation;
+static struct laser_fs *idle;
+static laser_status_t unit_status;
+static int unit_asked;
+static int unit_sees_change;
+
+struct laser_fs *laser_fs_swap_idle(int token, struct laser_fs *fs)
+{
+    (void) token;
+    struct laser_fs *was = idle;
+    idle = fs;
+    return was;
+}
+
+unsigned laser_media_generation(int token)
+{
+    (void) token;
+    return generation;
+}
+
+laser_status_t laser_scsi_cdb(int token, const uint8_t *cdb, int cdb_len,
+                              uint8_t *data, int data_len, int data_in,
+                              int *actual_len)
+{
+    (void) token;
+    (void) data;
+    (void) data_in;
+    (void) actual_len;
+    CHECK(cdb_len == 6 && cdb[0] == 0x00 && data_len == 0);
+    unit_asked++;
+    if (unit_sees_change) {
+        unit_sees_change = 0;
+        generation++;
+    }
+    return unit_status;
+}
+
 void laser_log(laser_log_level_t level, const char *fmt, ...)
 {
     (void) level;
@@ -114,6 +153,10 @@ static void load(const char *name)
     fail_lba = UINT32_MAX;
     fail_status = LASER_OK;
     commands = 0;
+    generation++;       /* another disc: nothing kept of the one before */
+    unit_status = LASER_OK;
+    unit_asked = 0;
+    unit_sees_change = 0;
 
     if (name == NULL)
         return;
@@ -637,6 +680,93 @@ int main(int argc, char **argv)
     laser_fs_close(fs);
     laser_fs_close(NULL);
 
+    /* ---- left mounted ---- */
+
+    static const struct { const char *name; fs_type_t type; } kinds[] = {
+        { "udf-files.img", LASER_FS_UDF },
+        { "joliet.iso", LASER_FS_JOLIET },
+    };
+    for (int i = 0; i < 2; i++) {
+        check_case(i == 0 ? "UDF, opened again: the same mount, the drive "
+                            "asked, no block read"
+                          : "Joliet, opened again: likewise");
+        load(kinds[i].name);
+        fs = mount(kinds[i].type);
+        CHECK(unit_asked == 0);
+        l = list(fs, "/");
+        const int listed = l.count;
+        list_free(&l);
+        laser_fs_t *const first = fs;
+        laser_fs_close(fs);
+        commands = 0;
+        fs = mount(kinds[i].type);
+        CHECK(fs == first && unit_asked == 1 && commands == 0);
+        l = list(fs, "/");
+        CHECK(l.status == LASER_OK && l.count == listed);
+        list_free(&l);
+
+        check_case("two open at once: a mount each, one kept");
+        laser_fs_t *second = mount(kinds[i].type);
+        CHECK(second != fs && commands > 0);
+        laser_fs_close(fs);
+        laser_fs_close(second);
+        CHECK(idle == second);
+
+        check_case("the disc changed, seen by the drive's answer alone, or "
+                   "by another consumer: mounted again");
+        commands = 0;
+        unit_sees_change = 1;
+        fs = mount(kinds[i].type);
+        CHECK(commands > 0);
+        laser_fs_close(fs);
+        commands = 0;
+        generation++;
+        fs = mount(kinds[i].type);
+        CHECK(commands > 0);
+
+        check_case("changed while it was open: not kept");
+        generation++;
+        laser_fs_close(fs);
+        CHECK(idle == NULL);
+
+        check_case("the disc gone, says the drive: said so, nothing read");
+        fs = mount(kinds[i].type);
+        laser_fs_close(fs);
+        commands = 0;
+        unit_status = LASER_ERR_MEDIA_GONE;
+        CHECK(laser_fs_open(1, &fs) == LASER_ERR_MEDIA_GONE);
+        CHECK(fs == NULL && idle == NULL && commands == 0);
+        unit_status = LASER_OK;
+
+        check_case("the drive not answering: mounted again");
+        fs = mount(kinds[i].type);
+        laser_fs_close(fs);
+        commands = 0;
+        unit_status = LASER_ERR_IO;
+        fs = mount(kinds[i].type);
+        CHECK(commands > 0);
+        unit_status = LASER_OK;
+
+        check_case("a path that names nothing: still kept");
+        l = list(fs, "/no such folder");
+        CHECK(l.status == LASER_ERR_REFUSED);
+        list_free(&l);
+        laser_fs_close(fs);
+        CHECK(idle != NULL);
+    }
+
+    check_case("a read that failed: not kept");
+    load("joliet.iso");
+    fs = mount(LASER_FS_JOLIET);
+    fail_lba = fs->root_lba;
+    fail_status = LASER_ERR_CANCELLED;
+    l = list(fs, "/");
+    CHECK(l.status == LASER_ERR_CANCELLED);
+    list_free(&l);
+    laser_fs_close(fs);
+    CHECK(idle == NULL);
+
+    laser_fs_free(laser_fs_swap_idle(1, NULL));
     free(image);
     return check_result();
 }

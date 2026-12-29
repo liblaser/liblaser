@@ -144,6 +144,18 @@ void laser_drop_media_events(laser_entry_t *entry)
     (void) entry;
 }
 
+/* ---- the file system left mounted: fs.c ---- */
+
+struct laser_fs { int unused; };
+
+static atomic_int freed;
+
+void laser_fs_free(struct laser_fs *fs)
+{
+    if (fs != NULL)
+        atomic_fetch_add(&freed, 1);
+}
+
 /* ---- the test ---- */
 
 static void quiet(void *opaque, laser_log_level_t level, const char *message)
@@ -222,6 +234,23 @@ int main(void)
     CHECK(atomic_load(&pinned) > 0);
     CHECK(atomic_load(&refused) > 0);
     CHECK(laser_pin(token) == NULL);
+
+    check_case("a file system left mounted: taken once, and freed with the "
+               "registration rather than found by the next one");
+    struct laser_fs a, b;
+    CHECK(laser_acquire(token) == LASER_OK);
+    CHECK(laser_fs_swap_idle(token, &a) == NULL);
+    CHECK(laser_fs_swap_idle(token, &b) == &a);
+    CHECK(laser_fs_swap_idle(token, NULL) == &b);
+    CHECK(laser_fs_swap_idle(token, NULL) == NULL);
+    CHECK(laser_fs_swap_idle(token, &a) == NULL);
+    CHECK(atomic_load(&freed) == 0);
+    laser_release(token);
+    CHECK(atomic_load(&freed) == 1);
+    CHECK(laser_fs_swap_idle(token, &b) == &b);
+    CHECK(laser_acquire(token) == LASER_OK);
+    CHECK(laser_fs_swap_idle(token, NULL) == NULL);
+    laser_release(token);
 
     return check_result();
 }

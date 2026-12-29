@@ -193,6 +193,21 @@ void laser_unpin(laser_entry_t *entry)
     pthread_mutex_unlock(&g_table_lock);
 }
 
+struct laser_fs *laser_fs_swap_idle(int token, struct laser_fs *fs)
+{
+    pthread_mutex_lock(&g_table_lock);
+    laser_entry_t *entry = find_entry_locked(token);
+    /* Not once its teardown has begun, as laser_pin(). */
+    if (entry != NULL && !entry->cancelled) {
+        struct laser_fs *idle = entry->idle_fs;
+        entry->idle_fs = fs;
+        fs = idle;
+    }
+    pthread_mutex_unlock(&g_table_lock);
+
+    return fs;
+}
+
 /** Waits until nothing uses @p entry any more. Its cancellation must have
  * been raised, so that no new pin is taken and the operations in flight give
  * up at their next checkpoint. Caller MUST hold g_registry_lock. */
@@ -770,6 +785,9 @@ static void teardown_entry_locked(laser_entry_t *entry)
     pthread_mutex_destroy(&entry->css_mtx);
     pthread_mutex_destroy(&entry->learnt_lock);
     pthread_mutex_destroy(&entry->io_lock);
+
+    /* Nobody puts one there or takes it any more: the entry is cancelled. */
+    laser_fs_free(entry->idle_fs);
 
     release_slot(entry);
 

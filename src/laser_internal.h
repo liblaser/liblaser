@@ -451,6 +451,11 @@ typedef struct {
     atomic_uint     reads_blocks;
     atomic_uint     reads_ms;
     atomic_uint     reads_longest_ms;
+
+    /* The file system laser_fs_close() left mounted for the next
+     * laser_fs_open(), NULL for none: see laser_fs_swap_idle(). Under
+     * g_table_lock. */
+    struct laser_fs *idle_fs;
 } laser_entry_t;
 
 /**
@@ -475,6 +480,21 @@ laser_entry_t *laser_pin(int token);
 
 /** Lets go of an entry laser_pin() returned. NULL is accepted, and ignored. */
 void laser_unpin(laser_entry_t *entry);
+
+/**
+ * Leaves @p fs mounted under @p token, for the next laser_fs_open() to take,
+ * and returns what was there - the caller's from then on, NULL for nothing.
+ * With @p fs NULL, only takes it. Whoever takes it has it alone.
+ *
+ * Kept with the registration, and freed at its teardown: a token used again
+ * for another device never finds it. Returns @p fs itself on a token not
+ * registered, or being released.
+ */
+struct laser_fs *laser_fs_swap_idle(int token, struct laser_fs *fs);
+
+/** Frees a file system without leaving it mounted - fs.c. Sends nothing to
+ * the drive. NULL is accepted, and ignored. */
+void laser_fs_free(struct laser_fs *fs);
 
 /**
  * Mark this entry cancelled, and test that mark.

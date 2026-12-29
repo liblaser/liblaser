@@ -89,7 +89,16 @@ typedef struct laser_fs laser_fs_t;
  */
 laser_status_t laser_fs_open(int token, laser_fs_t **fs);
 
-/** Unmount. NULL is accepted, and ignored. */
+/**
+ * Done with @p fs. NULL is accepted, and ignored.
+ *
+ * The file system stays mounted, one per token, until the next
+ * laser_fs_open() takes it, which then only asks the drive whether the disc
+ * is still there. Not once the disc has changed, nor after a read that
+ * failed. The last laser_release() unmounts it.
+ *
+ * The claim laser_fs_open() needs must still be held.
+ */
 void laser_fs_close(laser_fs_t *fs);
 
 /** One entry of a folder. */

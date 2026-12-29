@@ -62,6 +62,12 @@ struct laser_fs
     int token;
     fs_type_t type;
 
+    /* laser_media_generation() before the mount: the medium it is of. */
+    unsigned generation;
+    /* A read failed: what libudfread kept of the disc may be partial. Not
+     * left mounted. */
+    bool failed;
+
     /* LASER_FS_UDF. */
     udfread *udf;
     laser_udf_input_t udf_in;
@@ -759,6 +765,48 @@ static const char *fs_type_name(fs_type_t type)
     return "?";
 }
 
+void laser_fs_free(laser_fs_t *fs)
+{
+    if (fs == NULL)
+        return;
+    laser_udf_close(&fs->udf_in, fs->udf);
+    free(fs);
+}
+
+/* The file system the last laser_fs_close() left mounted under @p token, if
+ * the disc is still the one it was mounted on; NULL otherwise.
+ *
+ * The drive is asked first. It tells a change of disc once, to the next
+ * command, and mounting sends some; a listing may not, its blocks still in
+ * the window, and would be the previous disc's. Waited for as any command:
+ * another consumer's read is most often in progress, a film's as its
+ * subtitle files are opened.
+ *
+ * @p st receives the answer when it ends the matter - the disc or the drive
+ * gone, the caller stopping: nothing to mount then. LASER_OK otherwise. */
+static laser_fs_t *fs_take_idle(int token, laser_status_t *st)
+{
+    static const uint8_t test_unit_ready[6] = { 0x00 };
+
+    *st = LASER_OK;
+    laser_fs_t *fs = laser_fs_swap_idle(token, NULL);
+    if (fs == NULL)
+        return NULL;
+
+    laser_status_t ready = LASER_ERR_IO;
+    if (laser_media_generation(token) == fs->generation) {
+        ready = laser_scsi_cdb(token, test_unit_ready, sizeof(test_unit_ready),
+                               NULL, 0, 0, NULL);
+        if (laser_status_is_terminal(ready))
+            *st = ready;
+    }
+    if (ready == LASER_OK && laser_media_generation(token) == fs->generation)
+        return fs;
+
+    laser_fs_free(fs);
+    return NULL;
+}
+
 laser_status_t laser_fs_open(int token, laser_fs_t **out)
 {
     if (out == NULL) {
@@ -767,12 +815,24 @@ laser_status_t laser_fs_open(int token, laser_fs_t **out)
     }
     *out = NULL;
 
-    laser_fs_t *fs = calloc(1, sizeof(*fs));
+    laser_status_t st;
+    laser_fs_t *fs = fs_take_idle(token, &st);
+    if (st != LASER_OK)
+        return st;
+    if (fs != NULL) {
+        LOGI("token=%d: %s file system still mounted", token,
+             fs_type_name(fs->type));
+        *out = fs;
+        return LASER_OK;
+    }
+
+    fs = calloc(1, sizeof(*fs));
     if (fs == NULL)
         return LASER_ERR_IO;
     fs->token = token;
+    fs->generation = laser_media_generation(token);
 
-    laser_status_t st = udf_mount(fs);
+    st = udf_mount(fs);
     if (st == LASER_ERR_REFUSED)
         st = iso_mount(fs);
 
@@ -791,8 +851,20 @@ void laser_fs_close(laser_fs_t *fs)
 {
     if (fs == NULL)
         return;
-    laser_udf_close(&fs->udf_in, fs->udf);
-    free(fs);
+
+    /* Left mounted for the next one, in the place of the one there: closed
+     * last, this one is the most recent look at the disc. */
+    if (!fs->failed && laser_media_generation(fs->token) == fs->generation)
+        fs = laser_fs_swap_idle(fs->token, fs);
+    laser_fs_free(fs);
+}
+
+/* A read that failed: see laser_fs::failed. A path that names nothing is
+ * an answer. */
+static void fs_note(laser_fs_t *fs, laser_status_t st)
+{
+    if (st != LASER_OK && st != LASER_ERR_REFUSED)
+        fs->failed = true;
 }
 
 laser_status_t laser_fs_list(laser_fs_t *fs, const char *path,
@@ -808,6 +880,7 @@ laser_status_t laser_fs_list(laser_fs_t *fs, const char *path,
     fs_list_t l = { 0 };
     laser_status_t st = fs->type == LASER_FS_UDF ? udf_list(fs, path, &l)
                                                  : iso_list(fs, path, &l);
+    fs_note(fs, st);
     if (st != LASER_OK) {
         laser_fs_list_free(l.v, l.count);
         LOGI("token=%d: cannot list \"%s\" (status %d)", fs->token, path,
@@ -836,6 +909,7 @@ laser_status_t laser_fs_file(laser_fs_t *fs, const char *path,
     laser_status_t st = fs->type == LASER_FS_UDF
                       ? udf_file(fs, path, size, extents, count)
                       : iso_file(fs, path, size, extents, count);
+    fs_note(fs, st);
     if (st != LASER_OK)
         LOGI("token=%d: cannot locate \"%s\" (status %d)", fs->token, path,
              (int)st);
