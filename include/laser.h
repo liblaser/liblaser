@@ -429,6 +429,32 @@ laser_status_t laser_scsi_cdb_once(int token,
                                    int data_in, int *actual_len,
                                    unsigned timeout_ms);
 
+/**
+ * ioctl() on a DVD drive, as on Linux, with a token for the descriptor: for
+ * a program written for /dev/sr0, that is libdvdcss, which redirects its
+ * ioctl() here. The structures are those of <linux/cdrom.h> and <scsi/sg.h>.
+ *
+ *   DVD_AUTH         dvd_authinfo: every type but DVD_HOST_SEND_RPC_STATE,
+ *                    which sets the drive's region and fails with EPERM.
+ *                    DVD_INVALIDATE_AGID may also be given as 3Fh, the key
+ *                    format it stands for
+ *   DVD_READ_STRUCT  dvd_struct: DVD_STRUCT_COPYRIGHT, DVD_STRUCT_DISCKEY
+ *   SG_IO            struct sg_io_hdr, without iovec. Its timeout and flags
+ *                    are ignored
+ *
+ * Each is one laser_scsi_cdb(), whose rules hold: a claim is needed, and a
+ * CSS session for what changes the authentication state. A failure leaves
+ * the structure untouched - SG_IO's data buffer aside - and SG_IO returns -1
+ * for a command the drive failed, where Linux returns 0 and a status.
+ *
+ * @return 0, or -1 with errno set: ENOTTY for another request, EINVAL for
+ *         another type or LASER_ERR_INVALID, EBADF for
+ *         LASER_ERR_NO_SUCH_TOKEN, ENOMEDIUM for LASER_ERR_MEDIA_GONE,
+ *         ENODEV for LASER_ERR_NO_DEVICE, ECANCELED for
+ *         LASER_ERR_CANCELLED, and EIO for anything else.
+ */
+int laser_ioctl(int token, unsigned long request, void *arg);
+
 /* ============================================================================
  * CSS authentication sessions
  *

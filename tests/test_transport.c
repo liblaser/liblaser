@@ -1,7 +1,7 @@
-/* bot.c, scsi.c and medium.c against a scripted Bulk-Only device, in place
- * of libusb: each command block sent is handed to the case's scenario, which
- * queues what the device sends back - data, a stall, a status - or nothing,
- * for a device that does not answer.
+/* bot.c, scsi.c, medium.c and ioctl.c against a scripted Bulk-Only device, in
+ * place of libusb: each command block sent is handed to the case's scenario,
+ * which queues what the device sends back - data, a stall, a status - or
+ * nothing, for a device that does not answer.
  *
  * What is tested is what the transport and the command layer make of a
  * device's answers: the framing they accept, the sense they read, when they
@@ -22,6 +22,7 @@
 #include "../src/bot.c"
 #include "../src/scsi.c"
 #include "../src/medium.c"
+#include "../src/ioctl.c"
 
 #include "check.h"
 
@@ -761,6 +762,176 @@ static void unit_ready(void)
     CHECK(unlocks == 0);
 }
 
+/* A drive holding a CSS disc: each answer's data are the bytes 1, 2, 3...
+ * after its header, so that a field read from the wrong place shows. */
+static void css_drive(const uint8_t *cdb, int nth)
+{
+    (void) nth;
+    const int len = cdb[8] << 8 | cdb[9];
+    if (cdb[0] == GPCMD_SEND_KEY) {
+        expects_data_out = 1;
+    } else if (len > 0) {
+        uint8_t answer[4096] = { 0 };
+        for (int i = 4; i < len; i++)
+            answer[i] = (uint8_t)(i - 3);
+        if (cdb[0] == GPCMD_REPORT_KEY && cdb[10] == 0)
+            answer[7] = 0x80;               /* AGID 2 */
+        if (cdb[0] == GPCMD_REPORT_KEY && cdb[10] == 8) {
+            answer[4] = 0x65;               /* type 1, 4 changes, 5 resets */
+            answer[5] = 0xfd;
+            answer[6] = 1;
+        }
+        queue_bytes(answer, len);
+    }
+    queue_status(0);
+}
+
+/* The same drive, failing every command. */
+static void css_drive_fails(const uint8_t *cdb, int nth)
+{
+    expects_data_out = cdb[0] == GPCMD_SEND_KEY;
+    if (cdb[0] == GPCMD_REPORT_KEY || cdb[0] == GPCMD_READ_DVD_STRUCTURE)
+        queue_failed_read();
+    else
+        commands_fail(cdb, nth);
+}
+
+/* The last command: its opcode, format, AGID and length. */
+static int sent_key(int opcode, int format, int agid, int len)
+{
+    return last_cdb_len == 12 && last_cdb[0] == opcode && last_cdb[7] == 0 &&
+           last_cdb[10] == (agid << 6 | format) &&
+           (last_cdb[8] << 8 | last_cdb[9]) == len;
+}
+
+static void ioctls(void)
+{
+    static const uint8_t bytes[10] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+    dvd_authinfo ai;
+
+    begin("DVD_AUTH: an AGID", css_drive);
+    memset(&ai, 0, sizeof(ai));
+    ai.type = DVD_LU_SEND_AGID;
+    CHECK(laser_ioctl(1, DVD_AUTH, &ai) == 0);
+    CHECK(sent_key(0xa4, 0, 0, 8) && ai.lsa.agid == 2);
+
+    begin("DVD_AUTH: the handshake", css_drive);
+    memset(&ai, 0, sizeof(ai));
+    ai.type = DVD_HOST_SEND_CHALLENGE;
+    ai.hsc.agid = 2;
+    memcpy(ai.hsc.chal, bytes, 10);
+    CHECK(laser_ioctl(1, DVD_AUTH, &ai) == 0);
+    CHECK(sent_key(0xa3, 1, 2, 16) && data_out_len == 16);
+    CHECK(data_out[1] == 14 && memcmp(data_out + 4, bytes, 10) == 0);
+    CHECK(ai.type == DVD_LU_SEND_KEY1);
+    CHECK(laser_ioctl(1, DVD_AUTH, &ai) == 0);
+    CHECK(sent_key(0xa4, 2, 2, 12) && memcmp(ai.lsk.key, bytes, 5) == 0);
+    memset(&ai, 0, sizeof(ai));
+    ai.type = DVD_LU_SEND_CHALLENGE;
+    ai.lsc.agid = 2;
+    CHECK(laser_ioctl(1, DVD_AUTH, &ai) == 0);
+    CHECK(sent_key(0xa4, 1, 2, 16) && memcmp(ai.lsc.chal, bytes, 10) == 0);
+    memset(&ai, 0, sizeof(ai));
+    ai.type = DVD_HOST_SEND_KEY2;
+    ai.hsk.agid = 2;
+    memcpy(ai.hsk.key, bytes, 5);
+    CHECK(laser_ioctl(1, DVD_AUTH, &ai) == 0);
+    CHECK(sent_key(0xa3, 3, 2, 12) && data_out_len == 12);
+    CHECK(data_out[1] == 10 && memcmp(data_out + 4, bytes, 5) == 0);
+    CHECK(ai.type == DVD_AUTH_ESTABLISHED);
+
+    begin("DVD_AUTH: a title key", css_drive);
+    memset(&ai, 0, sizeof(ai));
+    ai.type = DVD_LU_SEND_TITLE_KEY;
+    ai.lstk.agid = 3;
+    ai.lstk.lba = 0x123456;
+    CHECK(laser_ioctl(1, DVD_AUTH, &ai) == 0);
+    CHECK(sent_key(0xa4, 4, 3, 12));
+    CHECK(memcmp(last_cdb + 2, "\x00\x12\x34\x56", 4) == 0);
+    CHECK(memcmp(ai.lstk.title_key, bytes + 1, 5) == 0);
+
+    begin("DVD_AUTH: the authentication flag, the region, an AGID given back",
+          css_drive);
+    memset(&ai, 0, sizeof(ai));
+    ai.type = DVD_LU_SEND_ASF;
+    CHECK(laser_ioctl(1, DVD_AUTH, &ai) == 0);
+    CHECK(sent_key(0xa4, 5, 0, 8) && ai.lsasf.asf == 0);
+    memset(&ai, 0, sizeof(ai));
+    ai.type = DVD_LU_SEND_RPC_STATE;
+    CHECK(laser_ioctl(1, DVD_AUTH, &ai) == 0);
+    CHECK(sent_key(0xa4, 8, 0, 8));
+    CHECK(ai.lrpcs.type == 1 && ai.lrpcs.vra == 4 && ai.lrpcs.ucca == 5);
+    CHECK(ai.lrpcs.region_mask == 0xfd && ai.lrpcs.rpc_scheme == 1);
+    static const uint8_t invalidate[] = { DVD_INVALIDATE_AGID, 0x3f };
+    for (int i = 0; i < 2; i++) {
+        memset(&ai, 0, sizeof(ai));
+        ai.type = invalidate[i];
+        ai.lsa.agid = 1;
+        CHECK(laser_ioctl(1, DVD_AUTH, &ai) == 0);
+        CHECK(sent_key(0xa4, 0x3f, 1, 0));
+    }
+
+    begin("DVD_READ_STRUCT: the copyright, the disc key", css_drive);
+    dvd_struct s;
+    memset(&s, 0, sizeof(s));
+    s.type = DVD_STRUCT_COPYRIGHT;
+    s.copyright.layer_num = 1;
+    CHECK(laser_ioctl(1, DVD_READ_STRUCT, &s) == 0);
+    CHECK(last_cdb[0] == 0xad && last_cdb[6] == 1 && last_cdb[7] == 1);
+    CHECK(last_cdb[9] == 8 && s.copyright.cpst == 1 && s.copyright.rmi == 2);
+    memset(&s, 0, sizeof(s));
+    s.type = DVD_STRUCT_DISCKEY;
+    s.disckey.agid = 2;
+    CHECK(laser_ioctl(1, DVD_READ_STRUCT, &s) == 0);
+    CHECK(last_cdb[7] == 2 && last_cdb[10] == 0x80);
+    CHECK((last_cdb[8] << 8 | last_cdb[9]) == 2052);
+    CHECK(s.disckey.value[0] == 1 && s.disckey.value[2047] == 0);
+
+    begin("SG_IO: a command from the caller, answered short", css_drive);
+    uint8_t cdb[12] = { 0xad, [7] = 6, [9] = 20 }, data[32];
+    struct sg_io_hdr hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.interface_id = 'S';
+    hdr.dxfer_direction = SG_DXFER_FROM_DEV;
+    hdr.cmd_len = sizeof(cdb);
+    hdr.cmdp = cdb;
+    hdr.dxfer_len = sizeof(data);
+    hdr.dxferp = data;
+    hdr.status = 0xff;
+    CHECK(laser_ioctl(1, SG_IO, &hdr) == 0);
+    CHECK(memcmp(last_cdb, cdb, 12) == 0 && data[4] == 1);
+    CHECK(hdr.status == 0 && hdr.resid == 12);
+
+    begin("a refused key: an error, the structure untouched",
+          css_drive_fails);
+    sense_key = 5, sense_asc = 0x6f, sense_ascq = 0;
+    memset(&ai, 0, sizeof(ai));
+    ai.type = DVD_HOST_SEND_KEY2;
+    errno = 0;
+    CHECK(laser_ioctl(1, DVD_AUTH, &ai) == -1 && errno == EIO);
+    CHECK(ai.type == DVD_HOST_SEND_KEY2);
+    hdr.status = 0xff;
+    CHECK(laser_ioctl(1, SG_IO, &hdr) == -1 && errno == EIO);
+
+    begin("no disc", css_drive_fails);
+    sense_key = 2, sense_asc = 0x3a, sense_ascq = 0;
+    memset(&ai, 0, sizeof(ai));
+    ai.type = DVD_LU_SEND_AGID;
+    CHECK(laser_ioctl(1, DVD_AUTH, &ai) == -1 && errno == ENOMEDIUM);
+
+    begin("what is not supported: nothing sent", css_drive);
+    ai.type = DVD_HOST_SEND_RPC_STATE;
+    CHECK(laser_ioctl(1, DVD_AUTH, &ai) == -1 && errno == EPERM);
+    ai.type = DVD_AUTH_FAILURE;
+    CHECK(laser_ioctl(1, DVD_AUTH, &ai) == -1 && errno == EINVAL);
+    s.type = DVD_STRUCT_PHYSICAL;
+    CHECK(laser_ioctl(1, DVD_READ_STRUCT, &s) == -1 && errno == EINVAL);
+    hdr.iovec_count = 1;
+    CHECK(laser_ioctl(1, SG_IO, &hdr) == -1 && errno == EINVAL);
+    CHECK(laser_ioctl(1, CDROMEJECT, &ai) == -1 && errno == ENOTTY);
+    CHECK(sent[0xa3] == 0 && sent[0xa4] == 0 && sent[0xad] == 0);
+}
+
 int main(void)
 {
     pthread_mutex_init(&entry.io_lock, NULL);
@@ -776,6 +947,7 @@ int main(void)
     timeouts();
     speed();
     unit_ready();
+    ioctls();
 
     return check_result();
 }

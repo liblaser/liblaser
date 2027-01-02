@@ -182,8 +182,9 @@ only, since a raw CD sector is a command and not a filesystem; libdvdcss enters
 at `registry.c` for the session bracket — `laser_acquire()` then
 `laser_css_session_begin()` in `dvdcss_open_common()`, unwound in both close
 paths —
-and at `scsi.c` for its key commands, every one of which goes through the
-single `LaserSend()` wrapper in `ioctl.c`. Nothing enters at `bot.c` or below.
+and at `scsi.c` for its key commands, through `laser_ioctl()` (`ioctl.c`),
+which takes Linux's DVD ioctls so that libdvdcss's own code for Linux serves
+unchanged. Nothing enters at `bot.c` or below.
 
 **Two libraries are deliberately absent.** libbluray
 takes its blocks from the access module's stream and needs no token.

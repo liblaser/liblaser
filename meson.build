@@ -7,7 +7,8 @@
 # Layout:
 #   include/            - the public headers; include/meson.build
 #   src/                - registry.c / usb.c / bot.c / disc.c / fs.c, the SCSI layer
-#                         scsi.c / ready.c / read.c / medium.c, and the
+#                         scsi.c / ready.c / read.c / medium.c, ioctl.c on
+#                         top of it, and the
 #                         internal headers; src/meson.build
 #   contrib/libusb/     - vendored libusb 1.0.30, a complete upstream release
 #                         tree. Compiled here rather than through its own
@@ -29,7 +30,7 @@
 # rather than given a meson.build of their own.
 
 project('liblaser', 'c',
-    version: '0.5.0',
+    version: '0.5.1',
     license: 'LGPL-2.1-or-later',
     meson_version: '>= 0.60.0',
     # GNU C11: _Static_assert in bot.c, and ##__VA_ARGS__ in LOG_QUIRK().

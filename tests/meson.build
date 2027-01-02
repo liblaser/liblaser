@@ -15,7 +15,7 @@
 # it. None links liblaser or libusb, and two only link libudfread: of the
 # rest, the headers alone are used.
 #
-#   test_transport   - bot.c, scsi.c and medium.c against a scripted
+#   test_transport   - bot.c, scsi.c, medium.c and ioctl.c against a scripted
 #                      Bulk-Only device
 #   test_read        - read.c against a command layer failing chosen blocks
 #   test_registry    - registry.c, operations in flight against teardowns
